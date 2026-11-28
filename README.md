@@ -1,0 +1,357 @@
+# FastSave
+
+一个用 **Rust + Tauri 2** 写的跨平台桌面下载器：自带多线程分片引擎，整合 aria2c（磁力 / BT / 无 Range 直链）、yt-dlp（视频站点）与 Chrome 嗅探扩展。界面是一张单页工作台——顶栏导航、左侧任务视图、右侧「嗅探与极速下载控制台」。
+
+![FastSave 主界面](docs/main.png)
+
+> 截图为本机 macOS 实际运行效果（1200×780）：一个 1 GB 直链正在 8 线程分片下载，另有两个已完成任务；左栏是任务视图与磁盘卡片，底部是全局速率与分片并发。
+
+---
+
+## 目录
+
+- [功能](#功能)
+- [下载引擎：三条通道](#下载引擎三条通道)
+- [界面结构](#界面结构)
+- [技术架构](#技术架构)
+- [目录结构](#目录结构)
+- [快速开始](#快速开始)
+- [外部依赖（aria2c / yt-dlp / ffmpeg）](#外部依赖aria2c--yt-dlp--ffmpeg)
+- [Windows 与 macOS 兼容性](#windows-与-macos-兼容性)
+- [Chrome 嗅探扩展](#chrome-嗅探扩展)
+- [本地嗅探接口](#本地嗅探接口)
+- [数据目录、端口与快捷键](#数据目录端口与快捷键)
+- [已知限制](#已知限制)
+- [开发路线](#开发路线)
+- [许可](#许可)
+
+---
+
+## 功能
+
+**下载**
+
+- **多线程 Range 分片**：先探测 `Content-Length` 与 `Accept-Ranges`，再按 4 MB/片切分，最多 16 路并发；每片独立进度、独立重试，分片条实时着色。
+- **断点续传**：每个分片按已下载字节续传，暂停后恢复不会重新拉整段。
+- **同链接去重**：队列里已存在且未删除 / 未出错的同一 URL，不会重复建任务。
+- **任务生命周期**：暂停 / 恢复 / 全部暂停 / 全部恢复 / 删除（进回收站）/ 还原 / 彻底删除 / 清空已完成。
+- **磁力、BT、无 Range 直链**：交给内置 aria2c JSON-RPC（`--split 16`）。
+- **视频站点**：交给 yt-dlp 子进程，解析清晰度并选择格式。
+- **全局速率限制**：令牌桶，跨任务共享（设置里的「限速」）。
+- **磁盘统计**：实时读取目标磁盘的总量 / 已用 / 可用，左侧存储卡按百分比渲染。
+- **缩略图与角标**：ffmpeg 抽帧 + ffprobe 读时长 / 分辨率 / 编码，错误时静默降级。
+
+**嗅探**
+
+- 本地 HTTP 嗅探服务（`127.0.0.1:17890`），Chrome 扩展把页面里发现的媒体 URL 上报进「资源嗅探」列表。
+- 列表项可一键「加入下载」；顶栏与左栏显示未处理数量。
+- 手动粘贴任意链接也能解析：直链、网页、B 站 / YouTube 等站点 URL、磁力。
+
+**界面**
+
+- 单页三区：顶栏（logo / 三个 tab / 全局搜索 / 新建任务 / 头像）、左栏（任务视图 + 格式筛选 + 本地存储）、主区（URL 输入 → 质量聚合 → 活动队列）。
+- 视图与格式筛选、搜索框可以叠加过滤，筛选状态有 chip 可一键清除。
+- 设置、资源嗅探、回收站是毛玻璃遮罩弹窗；剪贴板历史是右上角轻量浮层。
+- `⌘K` / `Ctrl+K` 聚焦全局搜索；搜索框里粘 URL 回车直接进解析面板。
+- 窗口顶栏按平台自适应：macOS 用系统红绿灯留白，Windows 用普通窗口标题栏（`body.win`）。
+
+---
+
+## 下载引擎：三条通道
+
+| 通道 | 触发条件 | 实现 | 进度来源 |
+| --- | --- | --- | --- |
+| `fast` | HEAD 探到长度且支持 Range | Rust 原生 `reqwest` 多线程分片，最多 16 片 | 每片 `done/total` 汇总 |
+| `aria` | 磁力 / BT / 无 Range / 探测失败 | 内置 aria2c 的 JSON-RPC（自动挑空闲端口 17161 起） | `aria2.tellStatus` 轮询 |
+| `ytdlp` | 命中视频站点（YouTube / B 站等） | yt-dlp 子进程 + 解析输出 | 进程 stdout / 文件大小估算 |
+
+分片规则（`slice_count`）：小于 1 MB 单线程；否则按每片 4 MB 估算，上限由设置里的「线程数」（默认 8，1–16）决定。
+
+失败策略：单片连续失败 6 次标记 `error`，其余片继续；暂停是软暂停（片边界退出），删除是硬取消。
+
+---
+
+## 界面结构
+
+```
+┌ 顶栏 ─────────────────────────────────────────────────────────────┐
+│ logo FastSave │ 下载队列 │ 资源嗅探 ② │ 设置 │ 搜索 ⌘K │ + 新建任务 │ 头像 │
+├───────────────┬───────────────────────────────────────────────────┤
+│ 左栏 250px     │ 嗅探与极速下载控制台   ● 全协议加速引擎激活  8/24 │
+│ 任务视图       │ ┌ URL 输入 ───────────────────── 粘贴 │ 一键解析 ┐│
+│  全部任务 ③    │ │ 质量聚合：格式卡 + 「添加并启动」                ││
+│  下载中 ①      │ │ 活动下载队列：分片条 / 暂停 / 打开目录 / 删除     ││
+│  已完成 ②      │ └───────────────────────────────────────────────┘│
+│  资源嗅探 ②    │                                                   │
+│  回收站 ⓪      │                                                   │
+│ 格式筛选       │                                                   │
+│  视频 / 音频 / │                                                   │
+│  文档与压缩包  │                                                   │
+│ 本地存储 79%   │                                                   │
+├───────────────┴───────────────────────────────────────────────────┤
+│ 全局总下行 659 KB/s │ 分片并发 8 线程 │ 目标磁盘 Downloads 95.9 GB  │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+- **顶栏 tab**：`下载队列`（主视图）、`资源嗅探`（弹窗）、`设置`（弹窗）。tab 高亮与弹窗状态双向同步。
+- **左栏**：任务视图切换 + 格式多选筛选，带实时计数；底部存储卡读 `stats.usedSpace / totalSpace`。
+- **主区**：解析结果是一组「质量卡」（格式 / 体积 / 是否直链），点「添加并启动」入队。
+
+![解析结果与质量聚合](docs/analyze.png)
+
+![资源嗅探弹窗](docs/sniff.png)
+
+---
+
+## 技术架构
+
+```
+┌────────────────────────────── Tauri 2 WebView（ui/） ─────────────────────────────┐
+│ index.html + styles.css + app.js（原生 JS，无框架、无构建步骤）                        │
+│   state: view / kinds / query  →  renderTasks / renderCounts / renderStats          │
+└───────────────────────────────▲──────────────────────────────────────────────────┘
+                                │ window.__TAURI__.core.invoke（20+ 个命令）
+┌───────────────────────────────┴──────────────────── Rust（src-tauri/src/）─────────┐
+│ lib.rs                                                                             │
+│  ├─ Engine：tasks / settings / limiter / ctls / aria 句柄，持久化 tasks.json          │
+│  ├─ fast 引擎：probe → slice → run_seg 并发写同一文件的不同偏移                      │
+│  ├─ aria2 封装：spawn 子进程 + JSON-RPC（17161+，本地随机 secret）                  │
+│  ├─ yt-dlp 封装：spawn / kill / 解析清晰度                                          │
+│  ├─ 嗅探服务：tiny_http 127.0.0.1:17890，token 校验                                  │
+│  └─ 缩略图：ffmpeg 抽帧 + ffprobe 元数据                                            │
+│ platform.rs                                                                        │
+│  └─ open / reveal / pick_dir / clipboard / disk / kill / tool_exe / ffmpeg 路径      │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+要点：
+
+- **前端零构建**：`ui/` 是静态资源，`tauri.conf.json` 里 `frontendDist: "../ui"`。改 UI 只需 `cargo build`（资源会嵌进二进制）。
+- **不打包二进制**：仓库不含 aria2c / yt-dlp，运行时按「内置 bin 目录 → 随包 resources → PATH」三级查找，找不到只降级不崩。
+- **单实例**：绑定 `127.0.0.1:17899`，第二次启动直接退出。
+- **安全边界**：嗅探服务只监听回环地址，要求 `X-DL-Token: fastsave-local`；CSP 关闭（本地静态页，无远程内容）。
+
+---
+
+## 目录结构
+
+```
+.
+├── README.md
+├── LICENSE
+├── .gitignore
+├── package.json                 # 只用于可选的 tauri CLI（npm run dev / build）
+├── docs/                        # README 截图
+├── extension/                   # Chrome MV3 嗅探扩展（加载已解压即可）
+│   ├── manifest.json
+│   ├── bg.js                    # webRequest 观察媒体请求，POST 给 17890
+│   ├── content.js               # 视频右上角注入下载按钮
+│   ├── overlay.css
+│   └── test.html / test2.html    # 本地嗅探联调页
+├── ui/
+│   ├── index.html               # 顶栏 + 左栏 + 控制台 + 3 弹窗 + 剪贴板浮层
+│   ├── styles.css               # 设计令牌、布局、分片条、弹窗、响应式
+│   └── app.js                   # 状态、筛选、解析、队列、统计、弹窗、剪贴板
+└── src-tauri/
+    ├── Cargo.toml
+    ├── tauri.conf.json
+    ├── capabilities/default.json
+    ├── icons/                   # icon.png + icon.ico（Windows 用）
+    └── src/
+        ├── main.rs
+        ├── lib.rs               # 引擎 + 全部 IPC 命令 + 嗅探 HTTP 服务
+        └── platform.rs          # macOS / Windows / Linux 平台差异
+```
+
+---
+
+## 快速开始
+
+### 前置
+
+| 依赖 | 说明 |
+| --- | --- |
+| Rust（stable，1.77+） | <https://rustup.rs> |
+| Tauri 2 系统依赖 | macOS 装 Xcode Command Line Tools；Windows 装 **MSVC Build Tools + WebView2**（Win10/11 通常自带） |
+| Node.js（可选） | 只有想用 `npm run dev` / `npm run build` 时才需要 |
+
+Linux 额外需要 `libwebkit2gtk-4.1-dev`、`libgtk-3-dev` 等（见 Tauri 官方文档），本项目代码已按 Linux 分支写好，但未做重点验证。
+
+### 从源码编译运行
+
+```bash
+# macOS / Linux
+cargo build --manifest-path src-tauri/Cargo.toml
+./src-tauri/target/debug/fastsave-desktop
+
+# Windows（PowerShell / cmd）
+cargo build --manifest-path src-tauri\Cargo.toml
+.\src-tauri\target\debug\fastsave-desktop.exe
+```
+
+### 打包（可选，本仓库不提供成品）
+
+```bash
+# 需要 tauri-cli：cargo install tauri-cli --version "^2"  或  npm i && npx tauri
+cargo tauri build
+```
+
+`bundle.targets` 已设为 `"all"`：macOS 出 `.app` / `.dmg`，Windows 出 `.msi` / `.exe`；图标同时提供 `icon.png` 与 `icon.ico`。
+
+> 说明：当前没有做代码签名与公证。macOS 首次打开会被 Gatekeeper 拦，Windows 可能弹 SmartScreen，开发自用可右键放行。
+
+### 可选：国内网络加速拉依赖
+
+```bash
+# 仅本机生效，仓库不附带该配置
+mkdir -p .cargo && cat > .cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+[net]
+git-fetch-with-cli = true
+EOF
+```
+
+---
+
+## 外部依赖（aria2c / yt-dlp / ffmpeg）
+
+程序不会自己下载这些二进制，按以下顺序查找：
+
+1. **内置 bin 目录**
+   - macOS：`~/Library/Application Support/FastSave/bin/`
+   - Windows：`%APPDATA%\FastSave\bin\`
+   - Linux：`~/.config/FastSave/bin/`
+2. 随包 resources（自行打包时才需要）
+3. 系统 `PATH`（Windows 会自动补 `.exe`）
+
+建议放置：
+
+| 工具 | 作用 | 缺失后果 |
+| --- | --- | --- |
+| `aria2c` | 磁力 / BT / 无 Range 直链 | 这些任务不可用，其余照常 |
+| `yt-dlp` | YouTube / B 站等视频解析 | 视频站点解析失败，直链仍可用 |
+| `ffmpeg` + `ffprobe` | 缩略图、时长 / 分辨率 / 编码角标 | 卡片不显示缩略图，其余照常 |
+
+macOS 可用 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页下载 exe 丢进 bin 目录。
+
+---
+
+## Windows 与 macOS 兼容性
+
+平台差异集中在 `src-tauri/src/platform.rs`，业务代码不写 `cfg` 分支：
+
+| 能力 | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| 打开文件 / 目录 | `open` | `cmd /C start "" <path>` | `xdg-open` |
+| 在访达 / 资源管理器里定位 | `open -R` | `explorer /select,<path>` | 打开父目录 |
+| 选择目录 | `osascript choose folder` | PowerShell `FolderBrowserDialog` | `zenity` |
+| 读剪贴板 | `pbpaste` | `Get-Clipboard -Raw` | `xclip` |
+| 写剪贴板 | `pbcopy` | `Set-Clipboard` | `xclip` |
+| 磁盘容量 | `df -k` + `statvfs` | `Win32_LogicalDisk` | `df -k` |
+| 结束进程 | `kill -9` | `taskkill /F` | `kill -9` |
+| 清理孤儿 aria2 | `pkill -f aria2c` | `taskkill /F /IM aria2c.exe` | `pkill -f aria2c` |
+| 可执行名 | `aria2c` | 自动补 `.exe` | `aria2c` |
+| 标题栏 | `titleBarStyle: Overlay` + 红绿灯留白 | 原生标题栏（`body.win` 改内边距） | 原生标题栏 |
+
+**验证状态**：macOS 已完成编译 + 实机跑通（分片下载、解析、嗅探、设置、回收站）；Windows 代码路径已写好并通过编译期 `cfg` 隔离，但**未在 Windows 实机回归**——这是当前最需要补的一块。
+
+---
+
+## Chrome 嗅探扩展
+
+`extension/` 是 MV3 扩展（0.2.0），不需要上架：
+
+1. 打开 `chrome://extensions`，右上角开启「开发者模式」。
+2. 点「加载已解压的扩展程序」，选本仓库的 `extension/` 目录。
+3. 打开视频页，视频右上角会出现下载按钮；扩展同时在后台记录页面里的媒体请求。
+
+扩展做两件事：
+
+- `content.js` 给 `<video>` 挂角标按钮，点击直接把 `src` + 页面标题发给本地服务；
+- `bg.js` 用 `webRequest` 观察媒体 / XHR 响应，命中音视频就上报。
+
+App 里「设置 → 复制扩展路径」会给到应用数据目录下的 `extension` 副本（用于把扩展拷出来加载）。
+
+---
+
+## 本地嗅探接口
+
+```
+POST http://127.0.0.1:17890/sniff
+Content-Type: application/json
+X-DL-Token: fastsave-local
+
+{
+  "pageUrl": "https://www.bilibili.com/video/BV1xx411c7mD",
+  "src":     "https://upos-sz-mirrorcos.bilivideo.com/ugc/abc.mp4",
+  "title":   "演示视频"
+}
+```
+
+返回 `{"ok":true}`。缺 token 返回 403；body 不是合法 JSON 返回 400。上报项进入「资源嗅探」列表（内存 + 界面状态，重启清空），可一键加入下载。
+
+自测：
+
+```bash
+curl -X POST http://127.0.0.1:17890/sniff \
+  -H 'X-DL-Token: fastsave-local' \
+  -H 'Content-Type: application/json' \
+  -d '{"pageUrl":"https://example.com/a","src":"https://example.com/a.mp4","title":"测试"}'
+```
+
+---
+
+## 数据目录、端口与快捷键
+
+| 项目 | 位置 / 值 |
+| --- | --- |
+| 应用数据（`tasks.json` / `settings.json` / `aria2.pid`） | macOS `~/Library/Application Support/com.fastsave.desktop/`；Windows `%APPDATA%\com.fastsave.desktop\` |
+| 内核 bin | macOS `~/Library/Application Support/FastSave/bin/`；Windows `%APPDATA%\FastSave\bin\` |
+| 默认下载目录 | 系统下载目录（可在设置里改） |
+| 嗅探服务 | `127.0.0.1:17890` |
+| 单实例锁 | `127.0.0.1:17899` |
+| aria2 RPC | `127.0.0.1:17161` 起，自动找空闲端口 |
+| 全局搜索 | `⌘K`（macOS）/ `Ctrl+K`（Windows） |
+
+`settings.json` 字段：`dir`（下载目录）、`concurrency`（同时任务数）、`limit`（全局限速 MB/s，0 为不限）、`threads`（单任务分片数，1–16）。
+
+IPC 命令一览（`window.__TAURI__.core.invoke`）：
+
+```
+add_task  analyze_url  list_tasks  pause_task  resume_task  remove_task  restore_task
+purge_task  clear_completed  pause_all  resume_all  open_task_file  open_task_dir
+pick_dir  clipboard_text  write_clipboard  open_download_dir  stats  get_settings
+set_settings  list_sniff  add_sniff_task  clear_sniff  copy_extension_path  toggle_maximize
+```
+
+---
+
+## 已知限制
+
+- **Windows 未实机验证**：平台层按文档实现，首次在 Windows 跑可能需要微调（尤其是 PowerShell 选目录窗口与磁盘枚举）。
+- **没有代码签名**：macOS 需要右键打开，Windows 可能触发 SmartScreen。
+- **扩展未上架**：只能开发者模式加载；Chrome 重启后若提示「已停用开发者模式扩展」，重新开启即可。
+- **嗅探列表不持久化**：重启后清空（下载任务与设置会持久化）。
+- **yt-dlp 进度是估算**：按输出文件大小推算，遇到分片流可能略跳。
+- **aria2 子进程**：应用被强制结束时可能留下 aria2c 孤儿进程，下次启动会尝试清理；正常退出会带走。
+- **不支持登录态站点**：需要 cookies 的付费 / 会员视频不在支持范围。
+
+---
+
+## 开发路线
+
+- [ ] Windows / Linux 实机回归与 CI（GitHub Actions 双平台 `cargo check`）
+- [ ] 嗅探列表持久化 + 按域名折叠
+- [ ] 任务详情页（分片速度曲线、失败片重试）
+- [ ] 代理设置、UA / Referer 自定义
+- [ ] 代码签名与自动更新（Tauri updater）
+- [ ] 扩展支持 Firefox / Edge
+
+---
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

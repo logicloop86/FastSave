@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "FastSave 嗅探",
+  "version": "0.2.0",
+  "description": "在视频右上角加下载按钮，并记录页面里的媒体地址，交给 FastSave 下载。",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

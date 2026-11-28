@@ -1,0 +1,710 @@
+/* FastSave · 嗅探与极速下载控制台（左栏任务视图 + 顶栏导航 + 主控制台） */
+
+const TAURI = window.__TAURI__ || null;
+const inv = (cmd, args) => (TAURI ? TAURI.core.invoke(cmd, args) : Promise.reject(new Error('no-tauri')));
+
+const state = {
+  tasks: [],
+  stats: null,
+  settings: null,
+  sniff: [],
+  analysis: null,
+  sel: 0,
+  limit: 40,
+  view: 'all',            // all | downloading | done
+  kinds: new Set(),       // video | audio | doc
+  query: '',
+};
+
+/* ---------------- 演示数据（浏览器直接打开预览用） ---------------- */
+const DEMO_TASKS = [
+  {
+    id: 'd1', name: '深蓝之夜_EP01_极渊深处_2160p_AV1_DolbyAtmos.mp4', fmt: 'MP4', kind: 'video',
+    status: 'active', total: 4102000000, done: 2953000000, speed: 40265318, dir: '/Users/admin/Downloads',
+    url: 'https://www.bilibili.com/video/BV1kYLq1y7wx', res: '2160P', source: 'fast',
+    segments: Array.from({ length: 16 }, (_, i) => ({ idx: i, done: i < 11 ? 100 : (i === 11 ? 60 : 0), total: 100, status: i < 11 ? 'done' : (i === 11 ? 'active' : 'waiting'), speed: i === 11 ? 2516582 : 0 })),
+  },
+  {
+    id: 'd2', name: 'ubuntu-24.04.1-desktop-amd64.iso', fmt: 'ISO', kind: 'iso',
+    status: 'active', total: 6198000000, done: 4420000000, speed: 65116279, dir: '/Users/admin/Downloads',
+    url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04.1-desktop-amd64.iso', source: 'fast',
+    segments: Array.from({ length: 16 }, (_, i) => ({ idx: i, done: i < 11 ? 100 : 0, total: 100, status: i < 11 ? 'done' : (i === 11 ? 'active' : 'waiting'), speed: 0 })),
+  },
+  {
+    id: 'd3', name: 'Hans Zimmer - Interstellar (Live Master Tape 24bit-192kHz).flac', fmt: 'FLAC', kind: 'audio',
+    status: 'done', total: 509607936, done: 509607936, speed: 0, dir: '/Users/admin/Downloads',
+    url: 'https://example.com/interstellar.flac', source: 'fast', segments: [],
+  },
+  {
+    id: 'd4', name: '2025_全球数字媒体设计趋势白皮书.pdf', fmt: 'PDF', kind: 'doc',
+    status: 'done', total: 50960794, done: 50960794, speed: 0, dir: '/Users/admin/Downloads',
+    url: 'https://example.com/whitepaper.pdf', source: 'fast', segments: [],
+  },
+];
+
+/* ---------------- 工具 ---------------- */
+const KB = 1024;
+function bytes(n) {
+  if (!n) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = Math.floor(Math.log(n) / Math.log(KB));
+  i = Math.min(i, u.length - 1);
+  const v = n / Math.pow(KB, i);
+  return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(v >= 10 ? 1 : 2)) + ' ' + u[i];
+}
+function speed(n) { return bytes(n) + '/s'; }
+function eta(remain, sp) {
+  if (!sp || sp <= 0) return '--:--';
+  const s = Math.floor(remain / sp);
+  if (s <= 0) return '00:00';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = (x) => String(x).padStart(2, '0');
+  return h > 0 ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+}
+function pct(t) {
+  if (!t.total) return t.status === 'done' ? 100 : 0;
+  return Math.min(100, Math.max(0, (t.done / t.total) * 100));
+}
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } }
+function baseDir(p) { const s = String(p || '').replace(/\/+$/, ''); return s.split(/[\\/]/).pop() || s; }
+function shortPath(p) { return String(p || '').replace(/^\/Users\/[^/]+/, '~').replace(/^([A-Za-z]):\\Users\\[^\\]+/, '$1:\\Users\\…'); }
+function groupOf(t) {
+  if (t.kind === 'video') return 'video';
+  if (t.kind === 'audio') return 'audio';
+  return 'doc';
+}
+
+const ICON = {
+  video: '<svg viewBox="0 0 24 24"><rect x="3" y="5.4" width="13" height="13.2" rx="2.4"/><path d="m16 11.2 4.2-2.6v6.8L16 12.8"/></svg>',
+  audio: '<svg viewBox="0 0 24 24"><path d="M9.4 17.6V7.2l8-1.6v8.6"/><circle cx="6.8" cy="17.8" r="2.6"/><circle cx="14.8" cy="14.2" r="2.6"/></svg>',
+  doc: '<svg viewBox="0 0 24 24"><path d="M7 3.8h6.6L19 9.2v11H7z"/><path d="M13.4 3.9v5.3h5.2"/><path d="M9.6 14.6h5.6M9.6 17.2h4"/></svg>',
+  iso: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.6"/></svg>',
+  torrent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4l3 3.4h-6z"/><path d="M12 20l-3-3.4h6z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg>',
+  play: '<svg viewBox="0 0 24 24" class="ico"><path d="M8 5.6v12.8L18.8 12z"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" class="ico"><path d="M3.8 7.6h5.2l1.8 2.2h9.4v8.6H3.8z"/></svg>',
+  link: '<svg viewBox="0 0 24 24" class="ico"><path d="M10.2 13.8a3.4 3.4 0 0 0 4.8 0l2.3-2.3a3.4 3.4 0 0 0-4.8-4.8l-1.1 1.1"/><path d="M13.8 10.2a3.4 3.4 0 0 0-4.8 0l-2.3 2.3a3.4 3.4 0 0 0 4.8 4.8l1.1-1.1"/></svg>',
+  close: '<svg viewBox="0 0 24 24" class="ico"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg>',
+  grid: '<svg viewBox="0 0 24 24" class="ico"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>',
+  restore: '<svg viewBox="0 0 24 24" class="ico"><path d="M4.6 12a7.4 7.4 0 1 0 2.2-5.2"/><path d="M4.4 4.2v3.4h3.4"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" class="ico"><path d="M12 5v14M5 12h14"/></svg>',
+};
+
+function tileOf(t) {
+  switch (t.kind) {
+    case 'video': return 'video';
+    case 'audio': return 'audio';
+    case 'iso': return 'iso';
+    case 'torrent': return 'torrent';
+    default: return 'doc';
+  }
+}
+
+/* ---------------- 任务列表 ---------------- */
+function segBar(t) {
+  const p = pct(t);
+  const segs = (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
+  if (segs.length > 1) {
+    return {
+      label: `${segs.length} 线程实时分块传输:`,
+      bar: `<div class="p-bar">${segs.map(sg => {
+        const ok = sg.status === 'done' || (sg.total && sg.done >= sg.total);
+        const run = sg.status === 'active';
+        const err = sg.status === 'error';
+        const cls = ok ? 'ok' : err ? 'err' : run ? 'run' : 'seg';
+        return `<span class="seg ${cls}" title="分片 ${sg.idx + 1}"></span>`;
+      }).join('')}</div>`,
+      pct: p,
+    };
+  }
+  return {
+    label: t.status === 'done' ? '单线程下载完成:' : '单线程传输:',
+    bar: `<div class="single-bar ${t.status === 'done' ? 'done' : t.status === 'error' ? 'err' : ''}"><i style="width:${p}%"></i></div>`,
+    pct: p,
+  };
+}
+
+function taskHTML(t) {
+  const bar = segBar(t);
+  const done = t.status === 'done';
+  const paused = t.status === 'paused';
+  const err = t.status === 'error';
+  const active = t.status === 'active';
+  const waiting = t.status === 'waiting' || t.status === 'merging';
+  const remain = Math.max(0, (t.total || 0) - (t.done || 0));
+  const host = hostOf(t.url);
+  const tags = [];
+  if (done) tags.push('<span class="tag ok">100% 下载完毕</span>');
+  if (err) tags.push('<span class="tag err">下载失败</span>');
+  if (paused) tags.push('<span class="tag">已暂停</span>');
+  if (!done && !err && !paused) {
+    if (t.segments && t.segments.length > 1) tags.push(`<span class="tag">${t.segments.length} 线程分片</span>`);
+    else if (t.source === 'aria' && /^magnet:/.test(t.url)) tags.push('<span class="tag warn">BT 磁力</span>');
+    else if (t.source === 'ytdlp') tags.push('<span class="tag">视频解析</span>');
+    else if (t.source === 'aria') tags.push('<span class="tag warn">直链轮番重试</span>');
+  }
+
+  const meta = [];
+  if (active) meta.push(`<span>${speed(t.speed)}</span>`);
+  if (done) meta.push(`<span>${bytes(t.total || t.done)}</span>`);
+  else meta.push(`<span>已载 <b>${bytes(t.done)}</b> / ${bytes(t.total)}</span>`);
+  if (active) meta.push(`<span>剩余 00:${esc(eta(remain, t.speed))}</span>`);
+  if (host) meta.push(`<span>源: ${esc(host)}</span>`);
+  if (err && t.error) meta.push(`<span style="color:#d92d20">${esc(t.error)}</span>`);
+
+  const thumb = t.thumb
+    ? `<div class="thumb"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`
+    : `<div class="thumb">${ICON[tileOf(t)]}${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`;
+
+  const play = done ? `<button class="play-btn" data-act="play" data-id="${t.id}">${ICON.play} 即时播放</button>` : '';
+  const toggle = done ? '' : `<button class="icon-btn" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" title="${paused ? '继续' : '暂停'}">${paused ? ICON.play : ICON.pause}</button>`;
+
+  return `
+  <div class="task" data-id="${t.id}">
+    ${thumb}
+    <div class="t-main">
+      <div class="t-top">
+        <span class="t-name" title="${esc(t.name)}">${esc(t.name || '未命名任务')}</span>
+        ${tags.join('')}
+      </div>
+      <div class="t-meta">${meta.join('')}</div>
+      <div class="t-prog">
+        <span class="p-label">${ICON.grid} ${bar.label}</span>
+        ${bar.bar}
+        <span class="p-pct">${bar.pct.toFixed(0)}%</span>
+      </div>
+    </div>
+    <div class="t-actions">
+      ${play}
+      ${waiting ? '' : toggle}
+      <button class="icon-btn" data-act="folder" data-id="${t.id}" title="打开所在目录">${ICON.folder}</button>
+      <button class="icon-btn" data-act="copy" data-id="${t.id}" title="复制下载链接">${ICON.link}</button>
+      <button class="icon-btn danger" data-act="remove" data-id="${t.id}" title="移除">${ICON.close}</button>
+    </div>
+  </div>`;
+}
+
+function liveTasks() { return state.tasks.filter(t => t.status !== 'removed'); }
+
+function filteredTasks() {
+  let list = liveTasks();
+  if (state.view === 'downloading') list = list.filter(t => ['active', 'waiting', 'merging', 'paused'].includes(t.status));
+  if (state.view === 'done') list = list.filter(t => t.status === 'done');
+  if (state.kinds.size) list = list.filter(t => state.kinds.has(groupOf(t)));
+  if (state.query) {
+    const q = state.query.toLowerCase();
+    list = list.filter(t => (t.name || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q));
+  }
+  return list;
+}
+
+function renderCounts() {
+  const live = liveTasks();
+  const down = live.filter(t => ['active', 'waiting', 'merging', 'paused'].includes(t.status)).length;
+  const done = live.filter(t => t.status === 'done').length;
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  set('cntAll', live.length);
+  set('cntDown', down);
+  set('cntDone', done);
+  set('cntSniff', state.sniff.length);
+  set('cntTrash', state.tasks.filter(t => t.status === 'removed').length);
+  set('tabSniff', state.sniff.length);
+  set('cntVideo', live.filter(t => groupOf(t) === 'video').length);
+  set('cntAudio', live.filter(t => groupOf(t) === 'audio').length);
+  set('cntDoc', live.filter(t => groupOf(t) === 'doc').length);
+
+  document.querySelectorAll('#sideNav .side-item').forEach(el => {
+    el.classList.toggle('active', !!el.dataset.view && el.dataset.view === state.view);
+  });
+  document.querySelectorAll('#kindList .kind-item').forEach(el => {
+    el.classList.toggle('on', state.kinds.has(el.dataset.kind));
+  });
+  document.getElementById('qCount').textContent = `${down} 个运行中`;
+}
+
+function renderTasks() {
+  const list = document.getElementById('taskList');
+  const empty = document.getElementById('emptyState');
+  const items = filteredTasks();
+  const filtering = state.view !== 'all' || state.kinds.size || state.query;
+  if (!items.length) {
+    list.innerHTML = '';
+    empty.classList.add('show');
+    empty.querySelector('.empty-title').textContent = liveTasks().length ? (state.query ? '没有匹配的任务' : '这个视图里没有任务') : '还没有任务';
+    empty.querySelector('.empty-sub').textContent = liveTasks().length
+      ? '换个筛选条件，或清空筛选看全部任务'
+      : '在上面粘贴链接，回车或点「一键极速解析」开始';
+  } else {
+    empty.classList.remove('show');
+    list.innerHTML = items.slice(0, state.limit).map(taskHTML).join('');
+  }
+  const fb = document.getElementById('filterBar');
+  if (filtering) {
+    const bits = [];
+    if (state.view === 'downloading') bits.push('下载中');
+    if (state.view === 'done') bits.push('已完成');
+    state.kinds.forEach(k => bits.push({ video: '视频', audio: '音频', doc: '文档与压缩包' }[k]));
+    if (state.query) bits.push(`搜索「${state.query}」`);
+    document.getElementById('fbText').textContent = `筛选中：${bits.join(' · ')}（${items.length} 个）`;
+    fb.classList.remove('hidden');
+  } else {
+    fb.classList.add('hidden');
+  }
+}
+
+/* ---------------- 解析 ---------------- */
+function resLabel(h) {
+  const n = +h;
+  if (n >= 2160) return '4K 2160P';
+  if (n >= 1440) return '2K 1440P';
+  if (n >= 1080) return '1080P';
+  if (n >= 720) return '720P';
+  return n + 'P';
+}
+
+function qCardHTML(q, i) {
+  return `
+  <button class="q-card ${i === state.sel ? 'sel' : ''}" data-q="${i}">
+    <span class="q-radio"></span>
+    <span class="q-info">
+      <span class="q-label">${esc(q.head || '原文件')}</span>
+      <span class="q-sub">${esc(q.sub || '')}</span>
+    </span>
+    ${q.sizeText ? `<span class="q-size">${esc(q.sizeText)}</span>` : ''}
+  </button>`;
+}
+
+function renderAnalysis() {
+  const a = state.analysis;
+  const panel = document.getElementById('analysis');
+  if (!a) { panel.classList.add('hidden'); return; }
+  panel.classList.remove('hidden');
+  document.getElementById('anName').textContent = a.name ? ' ' + a.name : '';
+  document.getElementById('anNote').textContent = a.ok
+    ? (a.source === 'ytdlp' ? '已自动解析 · 清晰度可切换' : '直链探测完成 · 可立即下载')
+    : (a.error || '解析失败，仍可直接下载');
+
+  let cards = [];
+  const qs = a.qualities || [];
+  if (qs.length) {
+    cards = qs.map((q) => {
+      const h = q.height || 0;
+      const fps = /60fps/.test(q.label || '') ? ' 60FPS' : '';
+      const ext = (String(q.label || '').split('·').pop() || a.fmt || '').trim();
+      return {
+        head: resLabel(h) + (h >= 2160 ? ' HDR' : '') + fps,
+        sub: `${ext}${q.size ? ' · ' + bytes(q.size) : ''}`,
+        sizeText: q.size ? bytes(q.size) : '',
+        id: q.id,
+      };
+    });
+  } else {
+    cards = [{
+      head: a.fmt || '原文件',
+      sub: (a.size ? bytes(a.size) + ' · ' : '') + (a.source === 'aria' ? '磁力 / BT' : a.source === 'ytdlp' ? '视频页面' : '直链'),
+      sizeText: a.size ? bytes(a.size) : '',
+      id: null,
+    }];
+  }
+  document.getElementById('qList').innerHTML = cards.map(qCardHTML).join('');
+  state.cards = cards;
+  if (state.sel >= cards.length) state.sel = 0;
+}
+
+function demoAnalyze(u) {
+  const clean = u.split('?')[0].split('#')[0];
+  const name = clean.split('/').pop() || 'download.bin';
+  const ext = (name.includes('.') ? name.split('.').pop() : '').toUpperCase();
+  const kind = /^(MP4|MKV|WEBM|MOV|M4V)$/.test(ext) ? 'video' : (/^(MP3|M4A|FLAC|WAV)$/.test(ext) ? 'audio' : 'doc');
+  return { ok: true, name, size: 0, fmt: ext || 'URL', kind, height: null, source: 'http', qualities: [], error: null };
+}
+
+async function analyze() {
+  const u = document.getElementById('urlInput').value.trim();
+  if (!u) { focusUrl(); return; }
+  if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
+  const btn = document.getElementById('btnParse');
+  btn.disabled = true; btn.textContent = '解析中…';
+  document.getElementById('analysis').classList.add('hidden');
+  try {
+    const a = TAURI ? await inv('analyze_url', { url: u }) : demoAnalyze(u);
+    state.analysis = a; state.sel = 0;
+    renderAnalysis();
+  } catch (e) {
+    toast('解析失败：' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>一键极速解析`;
+  }
+}
+
+function focusUrl() {
+  const input = document.getElementById('urlInput');
+  input.focus();
+  input.select();
+  document.getElementById('body').scrollTo({ top: 0, behavior: 'smooth' });
+  const row = document.getElementById('urlRow');
+  row.classList.remove('pulse');
+  void row.offsetWidth;
+  row.classList.add('pulse');
+}
+
+async function startDownload() {
+  const u = document.getElementById('urlInput').value.trim();
+  if (!u) { focusUrl(); return; }
+  const existing = state.tasks.find(t => t.url === u && t.status !== 'removed');
+  if (existing) {
+    toast('这个链接已经在队列里了');
+    state.analysis = null;
+    document.getElementById('analysis').classList.add('hidden');
+    return;
+  }
+  const cards = state.cards || [];
+  const sel = cards[state.sel] ? cards[state.sel].id : null;
+  try {
+    await inv('add_task', { url: u, dir: null, sel });
+    toast('已加入下载队列');
+    state.analysis = null;
+    document.getElementById('analysis').classList.add('hidden');
+    document.getElementById('urlInput').value = '';
+    refresh();
+  } catch (e) { toast('添加失败：' + (e.message || e)); }
+}
+
+/* ---------------- 统计与面板 ---------------- */
+function renderStats() {
+  const s = state.stats || {};
+  const live = liveTasks();
+  let activeSegs = 0;
+  live.forEach(t => { if (t.status === 'active') activeSegs += Math.max(1, (t.segments || []).length); });
+
+  document.getElementById('statDown').textContent = speed(s.downloadSpeed || 0);
+  document.getElementById('statThreads').textContent = activeSegs;
+  document.getElementById('statDisk').textContent = baseDir(s.dir) || '--';
+  document.getElementById('statFree').textContent = s.freeSpace ? bytes(s.freeSpace) : '--';
+
+  const pill = document.getElementById('enginePill');
+  pill.classList.toggle('off', !s.engine);
+  pill.querySelector('b').textContent = s.engine ? '全协议加速引擎激活' : '引擎未连接';
+
+  const th = (state.settings && state.settings.threads) || 8;
+  const cc = (state.settings && state.settings.concurrency) || 3;
+  document.getElementById('poolNow').textContent = Math.min(activeSegs, th * cc);
+  document.getElementById('poolMax').textContent = th * cc;
+
+  // 侧栏存储卡
+  const total = s.totalSpace || 0, used = s.usedSpace || 0;
+  const p = total ? Math.round((used / total) * 100) : 0;
+  document.getElementById('diskPct').textContent = total ? p + '%' : '--%';
+  document.getElementById('diskBar').style.width = (total ? p : 0) + '%';
+  document.getElementById('diskUsed').textContent = total ? bytes(used) : '--';
+  document.getElementById('diskTotal').textContent = total ? bytes(total) : '--';
+
+  const es = document.getElementById('engineState');
+  if (es) { es.textContent = s.engine ? '运行中' : '不可用'; es.className = 'state ' + (s.engine ? 'ok' : 'bad'); }
+  const ys = document.getElementById('ytdlpState');
+  if (ys) { ys.textContent = s.ytdlp ? '已安装' : '未安装'; ys.className = 'state ' + (s.ytdlp ? 'ok' : 'bad'); }
+  if (s.dir) document.getElementById('setDir').textContent = shortPath(s.dir);
+}
+
+function renderTrash() {
+  const removed = state.tasks.filter(t => t.status === 'removed');
+  const list = document.getElementById('trashList');
+  if (!removed.length) { list.innerHTML = '<div class="simple-empty">回收站是空的</div>'; return; }
+  list.innerHTML = removed.map(t => `
+    <div class="simple-row">
+      <div class="info"><div class="t">${esc(t.name)}</div><div class="u">已移除 · ${bytes(t.total || t.done)}</div></div>
+      <button class="icon-btn" data-act="restore" data-id="${t.id}" title="恢复">${ICON.restore}</button>
+      <button class="icon-btn danger" data-act="purge" data-id="${t.id}" title="彻底删除">${ICON.close}</button>
+    </div>`).join('');
+}
+
+function renderSniff() {
+  const list = document.getElementById('sniffList');
+  if (!state.sniff.length) { list.innerHTML = '<div class="simple-empty">还没有嗅探到资源</div>'; return; }
+  list.innerHTML = state.sniff.map(s => `
+    <div class="simple-row">
+      <div class="info"><div class="t">${esc(s.title || s.url)}</div><div class="u">${esc(s.url)}</div></div>
+      <button class="ghost sm" data-act="sniff-add" data-id="${s.id}">${ICON.plus} 加入下载</button>
+    </div>`).join('');
+}
+
+/* 剪贴板历史 */
+const CLIP_KEY = 'fs_clip_hist';
+function clipHistory() { try { return JSON.parse(localStorage.getItem(CLIP_KEY) || '[]'); } catch { return []; } }
+function pushClip(text) {
+  const u = String(text || '').trim();
+  if (!u) return;
+  const list = clipHistory().filter(x => x !== u);
+  list.unshift(u);
+  localStorage.setItem(CLIP_KEY, JSON.stringify(list.slice(0, 8)));
+}
+function renderClipPop() {
+  const list = clipHistory();
+  const box = document.getElementById('clipList');
+  box.innerHTML = list.length
+    ? list.map(x => `<button class="pop-item" data-clip="${esc(x)}">${esc(x)}</button>`).join('')
+    : '<div class="pop-empty">还没有记录，点输入框右边的「粘贴」会存进来</div>';
+}
+
+/* ---------------- 设置 ---------------- */
+async function loadSettings() {
+  if (!TAURI) {
+    state.settings = { dir: '/Users/admin/Downloads', concurrency: 3, threads: 8, limit: 0 };
+    fillSettings();
+    return;
+  }
+  try { state.settings = await inv('get_settings'); fillSettings(); } catch { }
+}
+function fillSettings() {
+  const s = state.settings || {};
+  document.getElementById('setDir').textContent = shortPath(s.dir || '--');
+  document.getElementById('setConcurrency').value = s.concurrency ?? 3;
+  document.getElementById('setLimit').value = s.limit ?? 0;
+  document.getElementById('setThreads').value = s.threads ?? 8;
+}
+async function saveSettings(patch) {
+  if (!TAURI) return;
+  try {
+    state.settings = await inv('set_settings', Object.assign({
+      concurrency: +(document.getElementById('setConcurrency').value || 3),
+      limit: +(document.getElementById('setLimit').value || 0),
+      threads: +(document.getElementById('setThreads').value || 8),
+    }, patch || {}));
+    fillSettings();
+    refresh();
+  } catch (e) { toast('保存失败：' + (e.message || e)); }
+}
+
+/* ---------------- 弹窗 ---------------- */
+function syncTabs() {
+  const open = ['sniffModal', 'trashModal', 'setModal'].find(id => !document.getElementById(id).classList.contains('hidden'));
+  document.querySelectorAll('#navTabs .tab').forEach(el => el.classList.remove('active'));
+  const active = open === 'sniffModal' ? 'sniff' : open === 'setModal' ? 'settings' : 'queue';
+  const el = document.querySelector(`#navTabs .tab[data-tab="${active}"]`);
+  if (el) el.classList.add('active');
+}
+function openModal(id) {
+  document.getElementById(id).classList.remove('hidden');
+  if (id === 'sniffModal') renderSniff();
+  if (id === 'trashModal') renderTrash();
+  if (id === 'setModal') fillSettings();
+  syncTabs();
+}
+function closeAllModals() {
+  document.querySelectorAll('.modal').forEach(m => m.classList.add('hidden'));
+  document.getElementById('clipPop').classList.add('hidden');
+  syncTabs();
+}
+
+/* ---------------- 通用 ---------------- */
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById('__toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+async function refresh() {
+  if (!TAURI) { renderTasks(); renderCounts(); renderStats(); return; }
+  try {
+    const [tasks, stats, sniff] = await Promise.all([inv('list_tasks'), inv('stats'), inv('list_sniff')]);
+    state.tasks = tasks || [];
+    state.stats = stats || null;
+    state.sniff = sniff || [];
+    renderTasks(); renderCounts(); renderStats();
+    if (!document.getElementById('trashModal').classList.contains('hidden')) renderTrash();
+    if (!document.getElementById('sniffModal').classList.contains('hidden')) renderSniff();
+  } catch (e) { console.warn('refresh failed', e); }
+}
+
+/* ---------------- 事件 ---------------- */
+function bindEvents() {
+  // 平台适配：Windows 上不使用 macOS 红绿灯留白
+  if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
+
+  // 顶栏导航
+  document.getElementById('navTabs').addEventListener('click', e => {
+    const b = e.target.closest('.tab');
+    if (!b) return;
+    const tab = b.dataset.tab;
+    if (tab === 'queue') { closeAllModals(); state.view = 'all'; renderTasks(); renderCounts(); }
+    if (tab === 'sniff') openModal('sniffModal');
+    if (tab === 'settings') openModal('setModal');
+  });
+  document.getElementById('btnAvatar').addEventListener('click', () => openModal('setModal'));
+  document.getElementById('btnNewTask').addEventListener('click', () => {
+    const q = document.getElementById('globalSearch').value.trim();
+    if (/^(https?:\/\/|magnet:)/.test(q)) { document.getElementById('urlInput').value = q; document.getElementById('globalSearch').value = ''; state.query = ''; renderTasks(); }
+    focusUrl();
+  });
+
+  // 全局搜索
+  const search = document.getElementById('globalSearch');
+  search.addEventListener('input', () => { state.query = search.value.trim(); renderTasks(); });
+  search.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const q = search.value.trim();
+    if (/^(https?:\/\/|magnet:)/.test(q)) {
+      document.getElementById('urlInput').value = q;
+      search.value = '';
+      state.query = '';
+      renderTasks();
+      analyze();
+    } else {
+      e.preventDefault();
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); search.focus(); search.select(); }
+  });
+
+  // 侧栏
+  document.getElementById('sideNav').addEventListener('click', e => {
+    const b = e.target.closest('.side-item');
+    if (!b) return;
+    if (b.dataset.open) { openModal(b.dataset.open); return; }
+    state.view = b.dataset.view;
+    renderTasks(); renderCounts();
+  });
+  document.getElementById('kindList').addEventListener('click', e => {
+    const b = e.target.closest('.kind-item');
+    if (!b) return;
+    const k = b.dataset.kind;
+    if (state.kinds.has(k)) state.kinds.delete(k); else state.kinds.add(k);
+    renderTasks(); renderCounts();
+  });
+  document.getElementById('btnClearFilter').addEventListener('click', () => {
+    state.view = 'all'; state.kinds.clear(); state.query = '';
+    document.getElementById('globalSearch').value = '';
+    renderTasks(); renderCounts();
+  });
+
+  // 输入与解析
+  document.getElementById('btnParse').addEventListener('click', analyze);
+  document.getElementById('urlInput').addEventListener('keydown', e => { if (e.key === 'Enter') analyze(); });
+  document.getElementById('btnPaste').addEventListener('click', async () => {
+    try {
+      const t = await inv('clipboard_text');
+      if (t) {
+        document.getElementById('urlInput').value = t;
+        pushClip(t);
+        analyze();
+      } else toast('剪贴板里没有文本');
+    } catch (e) { toast('读不到剪贴板：' + (e.message || e)); }
+  });
+  document.getElementById('btnStart').addEventListener('click', startDownload);
+  document.getElementById('qList').addEventListener('click', e => {
+    const b = e.target.closest('[data-q]');
+    if (!b) return;
+    state.sel = +b.dataset.q;
+    renderAnalysis();
+  });
+
+  // 队列操作
+  document.getElementById('taskList').addEventListener('click', async e => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const { act, id } = btn.dataset;
+    const t = state.tasks.find(x => x.id === id);
+    try {
+      if (act === 'play') await inv('open_task_file', { id });
+      else if (act === 'folder') await inv('open_task_dir', { id });
+      else if (act === 'copy') { if (t) { await inv('write_clipboard', { text: t.url }); toast('链接已复制'); } }
+      else if (act === 'pause') await inv('pause_task', { id });
+      else if (act === 'resume') await inv('resume_task', { id });
+      else if (act === 'remove') await inv('remove_task', { id });
+      refresh();
+    } catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnPauseAll').addEventListener('click', () => inv('pause_all').then(refresh).catch(() => { }));
+  document.getElementById('btnResumeAll').addEventListener('click', () => inv('resume_all').then(refresh).catch(() => { }));
+  document.getElementById('btnClearDone').addEventListener('click', () => inv('clear_completed').then(refresh).catch(() => { }));
+
+  // 剪贴板历史
+  document.getElementById('btnClip').addEventListener('click', () => {
+    renderClipPop();
+    document.getElementById('clipPop').classList.toggle('hidden');
+  });
+  document.getElementById('btnClipClear').addEventListener('click', () => { localStorage.removeItem(CLIP_KEY); renderClipPop(); });
+  document.getElementById('clipList').addEventListener('click', e => {
+    const b = e.target.closest('[data-clip]');
+    if (!b) return;
+    document.getElementById('urlInput').value = b.dataset.clip;
+    document.getElementById('clipPop').classList.add('hidden');
+    analyze();
+  });
+
+  // 弹窗关闭
+  document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => {
+    document.getElementById(b.dataset.close).classList.add('hidden');
+    syncTabs();
+  }));
+  document.querySelectorAll('.modal').forEach(m => {
+    m.addEventListener('click', e => { if (e.target === m) { m.classList.add('hidden'); syncTabs(); } });
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    closeAllModals();
+  });
+
+  // 设置
+  ['setConcurrency', 'setLimit', 'setThreads'].forEach(id => document.getElementById(id).addEventListener('change', () => saveSettings()));
+  document.getElementById('btnSetDir').addEventListener('click', changeDir);
+  document.getElementById('btnChangeDir').addEventListener('click', changeDir);
+  document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
+
+  // 回收站 / 嗅探
+  document.getElementById('trashList').addEventListener('click', async e => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    try {
+      if (b.dataset.act === 'restore') await inv('restore_task', { id: b.dataset.id });
+      else await inv('purge_task', { id: b.dataset.id });
+      refresh(); renderTrash();
+    } catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('sniffList').addEventListener('click', async e => {
+    const b = e.target.closest('[data-act="sniff-add"]'); if (!b) return;
+    try { await inv('add_sniff_task', { id: b.dataset.id }); closeAllModals(); refresh(); }
+    catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnClearSniff').addEventListener('click', () => inv('clear_sniff').then(() => { renderSniff(); refresh(); }).catch(() => { }));
+
+  // 分页加载
+  document.getElementById('body').addEventListener('scroll', e => {
+    const el = e.currentTarget;
+    if (state.limit < filteredTasks().length && el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+      state.limit += 40;
+      renderTasks();
+    }
+  });
+}
+
+async function changeDir() {
+  try {
+    const d = await inv('pick_dir');
+    if (!d) return;
+    await saveSettings({ dir: d });
+    toast('下载目录已切换到 ' + shortPath(d));
+  } catch (e) { if (String(e).indexOf('取消') < 0) toast(String(e.message || e)); }
+}
+
+/* ---------------- 启动 ---------------- */
+async function boot() {
+  bindEvents();
+  if (!TAURI) {
+    state.tasks = DEMO_TASKS.slice();
+    state.stats = { downloadSpeed: 105 * 1024 * 1024, freeSpace: 128.4 * 1024 * 1024 * 1024, totalSpace: 460 * 1024 * 1024 * 1024, usedSpace: 265 * 1024 * 1024 * 1024, engine: true, ytdlp: true, sniffPort: 17890, dir: '/Users/admin/Downloads' };
+    state.settings = { dir: '/Users/admin/Downloads', concurrency: 3, threads: 8, limit: 0 };
+    renderTasks(); renderCounts(); renderStats(); fillSettings();
+  } else {
+    await loadSettings();
+    await refresh();
+    setInterval(refresh, 1000);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', boot);

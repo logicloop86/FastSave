@@ -1,0 +1,17 @@
+# Rust / Tauri
+target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/*
+!src-tauri/resources/.gitkeep
+
+# Node（只用 tauri CLI 时才需要）
+node_modules/
+npm-debug.log*
+
+# 本机杂项
+.DS_Store
+*.log
+
+# 本机 cargo 镜像配置
+.cargo/

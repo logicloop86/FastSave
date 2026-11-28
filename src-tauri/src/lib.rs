@@ -1,0 +1,2137 @@
+// FastSave 桌面端（Tauri 2 + Rust）
+// 引擎：aria2c（JSON-RPC）+ yt-dlp（子进程），扩展嗅探接口 127.0.0.1:17890
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, RunEvent, State};
+
+mod platform;
+
+/* ============================ 数据模型 ============================ */
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Segment {
+    pub idx: u32,
+    pub start: u64,
+    pub end: u64,
+    pub gid: String,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub speed: u64,
+    #[serde(default)]
+    pub status: String, // waiting | active | done | error
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub kind: String,
+    pub fmt: String,
+    pub status: String,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub speed: u64,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub res: Option<String>,
+    #[serde(default)]
+    pub thumb: Option<String>,
+    #[serde(default)]
+    pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub gid: Option<String>,
+    #[serde(default)]
+    pub sel: Option<String>, // yt-dlp 指定的清晰度/格式 id
+    #[serde(default)]
+    pub added_at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SniffItem {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub kind: String,
+    #[serde(default)]
+    pub page: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub dir: String,
+    pub concurrency: u32,
+    pub limit: u32, // MB/s，0 为不限
+    #[serde(default = "default_threads")]
+    pub threads: u32, // 每个任务的切片（并发连接）数
+}
+
+fn default_threads() -> u32 {
+    8
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { dir: String::new(), concurrency: 3, limit: 0, threads: 8 }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub free_space: u64,
+    pub total_space: u64,
+    pub used_space: u64,
+    pub engine: bool,
+    pub ytdlp: bool,
+    pub sniff_port: u16,
+    pub dir: String,
+}
+
+/* ============================ 引擎状态 ============================ */
+
+pub struct Engine {
+    pub port: u16,
+    pub secret: String,
+    pub client: reqwest::Client,
+    pub tasks: Mutex<Vec<Task>>,
+    pub sniff: Mutex<Vec<SniffItem>>,
+    pub settings: Mutex<Settings>,
+    pub aria: Mutex<Option<Child>>,
+    pub ytdlp_pids: Mutex<HashMap<String, u32>>,
+    pub alive: AtomicBool,
+    pub bin_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub ctls: Mutex<HashMap<String, Arc<Ctl>>>,
+    pub permits: Mutex<Arc<tokio::sync::Semaphore>>,
+    pub limiter: Arc<Limiter>,
+}
+
+impl Engine {
+    fn aria_exe(&self) -> PathBuf {
+        self.bin_dir.join(if cfg!(windows) { "aria2c.exe" } else { "aria2c" })
+    }
+    fn ytdlp_exe(&self) -> Option<PathBuf> {
+        let p = self.bin_dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        if p.exists() {
+            return Some(p);
+        }
+        which("yt-dlp")
+    }
+    fn download_dir(&self) -> String {
+        self.settings.lock().unwrap().dir.clone()
+    }
+    fn save_tasks(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(&*self.tasks.lock().unwrap()) {
+            let _ = fs::write(self.data_dir.join("tasks.json"), s);
+        }
+    }
+    fn save_settings(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(&*self.settings.lock().unwrap()) {
+            let _ = fs::write(self.data_dir.join("settings.json"), s);
+        }
+    }
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/* ============================ 工具函数 ============================ */
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn rand_id(prefix: &str) -> String {
+    use rand::Rng;
+    let n: u32 = rand::thread_rng().gen();
+    format!("{}{:08x}", prefix, n)
+}
+
+fn base_name(p: &str) -> String {
+    let p = p.split('?').next().unwrap_or(p);
+    let p = p.split('#').next().unwrap_or(p);
+    p.rsplit(&['/', '\\'][..]).next().unwrap_or(p).to_string()
+}
+
+fn strip_query(u: &str) -> String {
+    u.split('?').next().unwrap_or(u).to_string()
+}
+
+fn ext_of(name: &str) -> String {
+    let base = base_name(&strip_query(name));
+    match base.rsplit_once('.') {
+        Some((_, e)) if e.len() <= 5 => e.to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn kind_of_ext(ext: &str) -> (&'static str, String) {
+    let kind = match ext {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "ts" | "m4v" | "wmv" | "m3u8" | "mpd" => "video",
+        "mp3" | "flac" | "m4a" | "aac" | "wav" | "ogg" | "opus" | "wma" => "audio",
+        "iso" | "img" => "iso",
+        "torrent" => "torrent",
+        _ => "doc",
+    };
+    (kind, if ext.is_empty() { "URL".into() } else { ext.to_uppercase() })
+}
+
+fn is_media_site(url: &str) -> bool {
+    let hosts = [
+        "youtube.com", "youtu.be", "bilibili.com", "b23.tv", "douyin.com", "iesdouyin.com",
+        "vimeo.com", "twitter.com", "x.com", "instagram.com", "facebook.com", "tiktok.com",
+        "twitch.tv", "dailymotion.com", "weibo.com", "ixigua.com", "kuaishou.com",
+    ];
+    hosts.iter().any(|h| url.contains(h))
+}
+
+fn wants_ytdlp(url: &str) -> bool {
+    let ext = ext_of(url);
+    matches!(ext.as_str(), "m3u8" | "mpd") || is_media_site(url)
+}
+
+fn is_direct_file(url: &str) -> bool {
+    let ext = ext_of(url);
+    matches!(
+        ext.as_str(),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "img" | "dmg" | "pkg"
+            | "exe" | "msi" | "apk" | "deb" | "rpm" | "pdf" | "doc" | "docx" | "xls" | "xlsx"
+            | "ppt" | "pptx" | "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "m4a"
+            | "wav" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "gguf" | "bin" | "torrent"
+    )
+}
+
+fn remember_paused(engine: &Engine, id: &str) -> Option<(String, String)> {
+    let tasks = engine.tasks.lock().unwrap();
+    tasks.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.dir.clone()))
+}
+
+/* ============================ aria2 JSON-RPC ============================ */
+
+async fn rpc(engine: &Engine, method: &str, params: Value) -> Result<Value, String> {
+    let mut arr: Vec<Value> = vec![json!(format!("token:{}", engine.secret))];
+    if let Value::Array(items) = params {
+        arr.extend(items);
+    }
+    let body = json!({ "jsonrpc": "2.0", "id": "fastsave", "method": method, "params": arr });
+    let res = engine
+        .client
+        .post(format!("http://127.0.0.1:{}/jsonrpc", engine.port))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("rpc 连接失败: {e}"))?;
+    let data: Value = res.json().await.map_err(|e| format!("rpc 解析失败: {e}"))?;
+    if let Some(err) = data.get("error") {
+        return Err(err.get("message").and_then(|m| m.as_str()).unwrap_or("aria2 错误").to_string());
+    }
+    Ok(data.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>) -> Result<String, String> {
+    let mut opts = json!({ "dir": dir });
+    if let Some(r) = referer {
+        if !r.is_empty() {
+            opts["referer"] = json!(r);
+        }
+    }
+    let r = rpc(engine, "aria2.addUri", json!([[url], opts])).await?;
+    r.as_str().map(|s| s.to_string()).ok_or_else(|| "aria2 未返回 gid".to_string())
+}
+
+async fn aria_add_torrent(engine: &Engine, url: &str, dir: &str) -> Result<String, String> {
+    let opts = json!({ "dir": dir, "seed-time": "0", "bt-save-metadata": "true" });
+    let r = rpc(engine, "aria2.addUri", json!([[url], opts])).await?;
+    r.as_str().map(|s| s.to_string()).ok_or_else(|| "aria2 未返回 gid".to_string())
+}
+
+/* ======================== 多线程切片下载器 ======================== */
+
+struct Probe {
+    len: u64,
+    ranges: bool,
+    name: Option<String>,
+}
+
+async fn probe(url: &str) -> Option<Probe> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .danger_accept_invalid_certs(true)
+        .build()
+        .ok()?;
+    let mut probe = Probe { len: 0, ranges: false, name: None };
+    if let Ok(res) = client.head(url).send().await {
+        probe.len = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        probe.ranges = res
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("bytes"))
+            .unwrap_or(false);
+        probe.name = res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .and_then(disposition_name);
+        if res.status().is_success() && probe.len > 0 && probe.ranges {
+            return Some(probe);
+        }
+    }
+    // HEAD 不给长度时用 Range: bytes=0-0 探一次
+    let res = client.get(url).header("Range", "bytes=0-0").send().await.ok()?;
+    if res.status().as_u16() != 206 {
+        return None;
+    }
+    let total = res
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next().map(|s| s.to_string()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if total > 0 {
+        probe.len = total;
+        probe.ranges = true;
+        Some(probe)
+    } else {
+        None
+    }
+}
+
+fn disposition_name(v: &str) -> Option<String> {
+    for part in v.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("filename*=") {
+            let r = rest.trim_matches('"');
+            let r = r.splitn(2, "''").last().unwrap_or(r);
+            if let Ok(decoded) = percent_decode(r) {
+                return Some(decoded);
+            }
+        }
+        if let Some(rest) = p.strip_prefix("filename=") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> Result<String, ()> {
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &s[i + 1..i + 3];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if out.is_empty() { Err(()) } else { Ok(out) }
+}
+
+fn slice_count(len: u64, threads: u32) -> u32 {
+    if len < 1024 * 1024 {
+        return 1;
+    }
+    let by_size = (len / (4 * 1024 * 1024)).max(2) as u32;
+    threads.clamp(1, 16).min(by_size).max(1)
+}
+
+#[derive(Default)]
+pub(crate) struct Ctl {
+    paused: AtomicBool,
+    cancel: AtomicBool,
+    running: AtomicBool,
+}
+
+/// 全局限速（令牌桶，跨任务共享）
+pub(crate) struct Limiter {
+    bps: std::sync::atomic::AtomicU64,
+    st: tokio::sync::Mutex<(Instant, f64)>,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Limiter {
+            bps: std::sync::atomic::AtomicU64::new(0),
+            st: tokio::sync::Mutex::new((Instant::now(), 0.0)),
+        }
+    }
+    fn set_mbps(&self, mb: u32) {
+        self.bps.store(mb as u64 * 1024 * 1024, Ordering::SeqCst);
+    }
+    async fn take(&self, bytes: u64) {
+        let bps = self.bps.load(Ordering::SeqCst);
+        if bps == 0 {
+            return;
+        }
+        let wait;
+        {
+            let mut s = self.st.lock().await;
+            let now = Instant::now();
+            let dt = now.duration_since(s.0).as_secs_f64();
+            s.1 = (s.1 + dt * bps as f64).min(bps as f64);
+            s.0 = now;
+            let need = bytes as f64;
+            if s.1 >= need {
+                s.1 -= need;
+                return;
+            }
+            wait = (need - s.1) / bps as f64;
+            s.1 = 0.0;
+        }
+        tokio::time::sleep(Duration::from_secs_f64(wait.min(1.0))).await;
+    }
+}
+
+fn ctl_of(engine: &Engine, id: &str) -> Arc<Ctl> {
+    let mut map = engine.ctls.lock().unwrap();
+    map.entry(id.to_string())
+        .or_insert_with(|| Arc::new(Ctl::default()))
+        .clone()
+}
+
+fn start_fast(engine: Arc<Engine>, id: String) {
+    let ctl = ctl_of(&engine, &id);
+    let was_running = ctl.running.swap(true, Ordering::SeqCst);
+    ctl.paused.store(false, Ordering::SeqCst);
+    if was_running {
+        return;
+    }
+    ctl.cancel.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        run_task(engine, id, ctl).await;
+    });
+}
+
+fn seg_mark(engine: &Engine, id: &str, idx: u32, status: &str) {
+    let mut tasks = engine.tasks.lock().unwrap();
+    if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+        if let Some(sg) = t.segments.iter_mut().find(|s| s.idx == idx) {
+            sg.status = status.to_string();
+        }
+        if status == "active" {
+            t.status = "active".into();
+        }
+    }
+}
+
+fn seg_advance(engine: &Engine, id: &str, idx: u32, add: u64, speed: u64) {
+    let mut tasks = engine.tasks.lock().unwrap();
+    if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+        let mut sum = 0u64;
+        let mut spd = 0u64;
+        for sg in t.segments.iter_mut() {
+            if sg.idx == idx {
+                sg.done = (sg.done + add).min(sg.total);
+                sg.speed = speed;
+                sg.status = "active".into();
+            }
+            sum += sg.done;
+            spd += sg.speed;
+        }
+        t.done = sum;
+        t.speed = spd;
+        t.status = "active".into();
+    }
+}
+
+/// 单个切片的下载循环（断点续传按 done 偏移继续）
+#[allow(clippy::too_many_arguments)]
+async fn run_seg(
+    engine: Arc<Engine>,
+    id: String,
+    ctl: Arc<Ctl>,
+    path: PathBuf,
+    url: String,
+    idx: u32,
+    start: u64,
+    end: u64,
+    mut done: u64,
+    seg_total: u64,
+) {
+    use std::io::{Seek, SeekFrom, Write};
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut fails = 0u32;
+    let mut spd_start = Instant::now();
+    let mut spd_bytes = 0u64;
+    let mut speed = 0u64;
+    loop {
+        if done >= seg_total {
+            seg_mark(&engine, &id, idx, "done");
+            return;
+        }
+        if ctl.cancel.load(Ordering::SeqCst) {
+            seg_mark(&engine, &id, idx, "paused");
+            return;
+        }
+        if ctl.paused.load(Ordering::SeqCst) {
+            seg_mark(&engine, &id, idx, "paused");
+            return;
+        }
+        let from = start + done;
+        let req = client.get(&url).header("Range", format!("bytes={}-{}", from, end));
+        let res = match req.send().await {
+            Ok(r) => r,
+            Err(_) => {
+                fails += 1;
+                if fails > 6 {
+                    seg_mark(&engine, &id, idx, "error");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                continue;
+            }
+        };
+        let st = res.status().as_u16();
+        if st != 206 && !(st == 200 && done == 0) {
+            fails += 1;
+            if fails > 6 {
+                seg_mark(&engine, &id, idx, "error");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            continue;
+        }
+        let mut file = match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => {
+                seg_mark(&engine, &id, idx, "error");
+                return;
+            }
+        };
+        let mut res = res;
+        while let Ok(Some(chunk)) = res.chunk().await {
+            if ctl.cancel.load(Ordering::SeqCst) || ctl.paused.load(Ordering::SeqCst) {
+                let _ = file.flush();
+                seg_mark(&engine, &id, idx, "paused");
+                return;
+            }
+            let n = chunk.len() as u64;
+            let left = seg_total - done;
+            let n = n.min(left);
+            if n == 0 {
+                break;
+            }
+            // 写到 start + done 位置
+            let off = start + done;
+            if file.seek(SeekFrom::Start(off)).is_err() || file.write_all(&chunk[..n as usize]).is_err() {
+                seg_mark(&engine, &id, idx, "error");
+                return;
+            }
+            done += n;
+            spd_bytes += n;
+            if spd_start.elapsed().as_millis() >= 900 {
+                let secs = spd_start.elapsed().as_secs_f64().max(0.2);
+                speed = (spd_bytes as f64 / secs) as u64;
+                spd_bytes = 0;
+                spd_start = Instant::now();
+            }
+            seg_advance(&engine, &id, idx, n, speed);
+            engine.limiter.take(n).await;
+            if done >= seg_total {
+                break;
+            }
+        }
+        let _ = file.flush();
+        if done >= seg_total {
+            seg_mark(&engine, &id, idx, "done");
+            return;
+        }
+        // 断开/未读完：重试
+        fails += 1;
+        if fails > 8 {
+            seg_mark(&engine, &id, idx, "error");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+}
+
+async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
+    let sem = engine.permits.lock().unwrap().clone();
+    let _permit = sem.acquire_owned().await;
+    let (url, dir, name, total, kind) = {
+        let tasks = engine.tasks.lock().unwrap();
+        match tasks.iter().find(|t| t.id == id) {
+            Some(t) => (t.url.clone(), t.dir.clone(), t.name.clone(), t.total, t.kind.clone()),
+            None => {
+                ctl.running.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+    };
+    let path = Path::new(&dir).join(&name);
+    if !Path::new(&dir).exists() {
+        let _ = fs::create_dir_all(&dir);
+    }
+    match fs::OpenOptions::new().create(true).read(true).write(true).open(&path) {
+        Ok(f) => {
+            if let Ok(m) = f.metadata() {
+                if m.len() < total {
+                    let _ = f.set_len(total);
+                }
+            }
+        }
+        Err(e) => {
+            let mut tasks = engine.tasks.lock().unwrap();
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                t.status = "error".into();
+                t.error = Some(format!("无法创建文件: {}", e));
+            }
+            drop(tasks);
+            engine.save_tasks();
+            ctl.running.store(false, Ordering::SeqCst);
+            return;
+        }
+    }
+
+    loop {
+        if ctl.cancel.load(Ordering::SeqCst) || ctl.paused.load(Ordering::SeqCst) {
+            break;
+        }
+        let (layout, done_all) = {
+            let tasks = engine.tasks.lock().unwrap();
+            match tasks.iter().find(|t| t.id == id) {
+                Some(t) => (
+                    t.segments
+                        .iter()
+                        .map(|s| (s.idx, s.start, s.end, s.done.min(s.total), s.total))
+                        .collect::<Vec<_>>(),
+                    !t.segments.is_empty() && t.segments.iter().all(|s| s.status == "done"),
+                ),
+                None => (Vec::new(), false),
+            }
+        };
+        if done_all || layout.is_empty() {
+            break;
+        }
+        let mut handles = Vec::new();
+        for (idx, start, end, done, seg_total) in layout {
+            handles.push(tauri::async_runtime::spawn(run_seg(
+                engine.clone(),
+                id.clone(),
+                ctl.clone(),
+                path.clone(),
+                url.clone(),
+                idx,
+                start,
+                end,
+                done,
+                seg_total,
+            )));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        let (has_err, all_done) = {
+            let tasks = engine.tasks.lock().unwrap();
+            match tasks.iter().find(|t| t.id == id) {
+                Some(t) => (
+                    t.segments.iter().any(|s| s.status == "error"),
+                    !t.segments.is_empty() && t.segments.iter().all(|s| s.status == "done"),
+                ),
+                None => (false, false),
+            }
+        };
+        if all_done || has_err {
+            break;
+        }
+        if ctl.paused.load(Ordering::SeqCst) || ctl.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    let (paused, cancel, all_done, has_err) = {
+        let tasks = engine.tasks.lock().unwrap();
+        match tasks.iter().find(|t| t.id == id) {
+            Some(t) => (
+                ctl.paused.load(Ordering::SeqCst),
+                ctl.cancel.load(Ordering::SeqCst),
+                !t.segments.is_empty() && t.segments.iter().all(|s| s.status == "done"),
+                t.segments.iter().any(|s| s.status == "error"),
+            ),
+            None => (false, true, false, false),
+        }
+    };
+    {
+        let mut tasks = engine.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            if cancel {
+                // 移除任务时不改状态，由命令侧处理
+            } else if paused {
+                t.status = "paused".into();
+                t.speed = 0;
+                for sg in t.segments.iter_mut() {
+                    if sg.status != "done" {
+                        sg.status = "paused".into();
+                    }
+                    sg.speed = 0;
+                }
+            } else if all_done {
+                t.status = "done".into();
+                t.done = t.total;
+                t.speed = 0;
+                t.error = None;
+            } else if has_err {
+                t.status = "error".into();
+                t.speed = 0;
+                t.error = Some("部分分片下载失败，点继续可重试".into());
+            } else {
+                t.status = "waiting".into();
+                t.speed = 0;
+            }
+        }
+    }
+    engine.save_tasks();
+    if all_done && !cancel && kind == "video" {
+        let tasks = engine.tasks.lock().unwrap();
+        let is_done = tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.status == "done" && t.thumb.is_none())
+            .unwrap_or(false);
+        drop(tasks);
+        if is_done {
+            spawn_thumb(engine.clone(), id.clone());
+        }
+    }
+    ctl.running.store(false, Ordering::SeqCst);
+}
+
+/* ============================ aria2 启动 ============================ */
+
+fn free_port() -> u16 {
+    for p in 17161..17261u16 {
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+    17161
+}
+
+fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
+    let exe = engine.aria_exe();
+    if !exe.exists() {
+        return Err(format!("缺少 aria2c：{}", exe.display()));
+    }
+    // 清掉上次异常退出留下的 aria2 孤儿进程（同一可执行文件）
+    platform::kill_aria_orphans(&exe);
+    std::thread::sleep(Duration::from_millis(120));
+    let port = engine.port;
+    let concurrency = engine.settings.lock().unwrap().concurrency;
+    let limit = engine.settings.lock().unwrap().limit;
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--enable-rpc",
+        &format!("--rpc-listen-port={port}"),
+        "--rpc-listen-all=false",
+        &format!("--rpc-secret={}", engine.secret),
+        "--continue=true",
+        &format!("--max-concurrent-downloads={concurrency}"),
+        "--split=16",
+        "--max-connection-per-server=16",
+        "--min-split-size=1M",
+        "--file-allocation=none",
+        "--summary-interval=0",
+        "--quiet=true",
+        "--check-certificate=false",
+    ]);
+    if limit > 0 {
+        cmd.arg(format!("--max-overall-download-limit={}K", limit * 1024));
+    }
+    let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let _ = fs::write(engine.data_dir.join("aria2.pid"), child.id().to_string());
+    *engine.aria.lock().unwrap() = Some(child);
+    Ok(())
+}
+
+async fn wait_aria(engine: &Arc<Engine>) {
+    for _ in 0..40 {
+        if rpc(engine, "aria2.getVersion", json!([])).await.is_ok() {
+            engine.alive.store(true, Ordering::SeqCst);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/* ============================ yt-dlp ============================ */
+
+fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
+    let (url, dir) = match remember_paused(&engine, &task_id) {
+        Some(v) => v,
+        None => return,
+    };
+    let sel = {
+        let tasks = engine.tasks.lock().unwrap();
+        tasks.iter().find(|t| t.id == task_id).and_then(|t| t.sel.clone())
+    };
+    let exe = match engine.ytdlp_exe() {
+        Some(e) => e,
+        None => {
+            update_task(&engine, &task_id, |t| {
+                t.status = "error".into();
+                t.error = Some("未安装 yt-dlp，可在设置里安装".into());
+            });
+            return;
+        }
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--newline",
+        "--no-color",
+        "--no-playlist",
+        "--no-simulate",
+        "--progress-template",
+        "dl:[FS]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        "-o",
+        "%(title)s.%(ext)s",
+        "--paths",
+        &dir,
+        "--print",
+        "after_move:filepath",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    if let Some(f) = sel.as_deref() {
+        if !f.trim().is_empty() {
+            // 清晰度只选了视频轨，音频让 yt-dlp 自动配最好的，避免下出无声视频
+            cmd.arg("-f").arg(format!("{}+bestaudio/best", f));
+        }
+    }
+    cmd.arg(&url);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            update_task(&engine, &task_id, |t| {
+                t.status = "error".into();
+                t.error = Some(format!("yt-dlp 启动失败: {e}"));
+            });
+            return;
+        }
+    };
+    engine.ytdlp_pids.lock().unwrap().insert(task_id.clone(), child.id());
+    update_task(&engine, &task_id, |t| {
+        t.status = "active".into();
+        t.error = None;
+    });
+
+    let stdout = child.stdout.take();
+    let eng = engine.clone();
+    let tid = task_id.clone();
+    std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().flatten() {
+                if let Some(rest) = line.strip_prefix("[FS]") {
+                    let f: Vec<&str> = rest.split('|').collect();
+                    let num = |i: usize| -> Option<u64> {
+                        f.get(i).and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v.max(0.0) as u64)
+                    };
+                    let done = num(0).unwrap_or(0);
+                    let total = num(1).or_else(|| num(2)).unwrap_or(0);
+                    let sp = num(3).unwrap_or(0);
+                    update_task(&eng, &tid, |t| {
+                        if total > 0 {
+                            t.total = total;
+                        }
+                        t.done = done;
+                        t.speed = sp;
+                        t.status = "active".into();
+                    });
+                } else if let Some(rest) = line.strip_prefix("[download] Destination: ") {
+                    set_name_from_path(&eng, &tid, rest.trim());
+                } else if let Some(idx) = line.find("[Merger] Merging formats into ") {
+                    let rest = &line[idx + "[Merger] Merging formats into ".len()..];
+                    set_name_from_path(&eng, &tid, rest.trim().trim_matches('"'));
+                } else if line.starts_with('/') && Path::new(line.trim()).exists() {
+                    set_name_from_path(&eng, &tid, line.trim());
+                }
+            }
+        }
+        let status = child.wait().ok();
+        eng.ytdlp_pids.lock().unwrap().remove(&tid);
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+        let mut size = 0u64;
+        if ok {
+            let (dir, name) = {
+                let tasks = eng.tasks.lock().unwrap();
+                tasks.iter().find(|t| t.id == tid).map(|t| (t.dir.clone(), t.name.clone())).unwrap_or_default()
+            };
+            if let Ok(meta) = fs::metadata(Path::new(&dir).join(&name)) {
+                size = meta.len();
+            }
+        }
+        update_task(&eng, &tid, |t| {
+            if ok {
+                if size > 0 {
+                    t.total = size;
+                    t.done = size;
+                } else if t.total > 0 {
+                    t.done = t.total;
+                }
+                t.status = "done".into();
+                t.speed = 0;
+                t.error = None;
+            } else if t.status != "paused" && t.status != "removed" {
+                t.status = "error".into();
+                if t.error.is_none() {
+                    t.error = Some("yt-dlp 退出异常".into());
+                }
+            }
+        });
+        eng.save_tasks();
+        if ok {
+            let video = {
+                let tasks = eng.tasks.lock().unwrap();
+                tasks.iter().find(|t| t.id == tid).map(|t| t.kind == "video" && t.thumb.is_none()).unwrap_or(false)
+            };
+            if video {
+                spawn_thumb(eng.clone(), tid.clone());
+            }
+        }
+    });
+}
+
+fn set_name_from_path(engine: &Arc<Engine>, id: &str, path: &str) {
+    let name = base_name(path);
+    if name.is_empty() {
+        return;
+    }
+    let ext = ext_of(&name);
+    let (kind, fmt) = kind_of_ext(&ext);
+    update_task(engine, id, |t| {
+        t.name = name.clone();
+        t.kind = kind.to_string();
+        t.fmt = fmt;
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            t.dir = parent.to_string_lossy().to_string();
+        }
+    });
+    engine.save_tasks();
+}
+
+fn update_task<F: FnOnce(&mut Task)>(engine: &Arc<Engine>, id: &str, f: F) {
+    if let Some(t) = engine.tasks.lock().unwrap().iter_mut().find(|t| t.id == id) {
+        f(t);
+    }
+}
+
+
+/* ============================ 缩略图 ============================ */
+
+fn ffmpeg_exe() -> Option<PathBuf> {
+    platform::ffmpeg_exe()
+}
+
+fn ffprobe_exe() -> Option<PathBuf> {
+    platform::ffprobe_exe()
+}
+
+fn probe_height(file: &Path) -> Option<u32> {
+    let ff = ffprobe_exe()?;
+    let out = Command::new(ff)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse::<u32>().ok()
+}
+
+fn spawn_thumb(engine: Arc<Engine>, id: String) {
+    std::thread::spawn(move || {
+        let (dir, name, has_thumb, kind) = {
+            let tasks = engine.tasks.lock().unwrap();
+            match tasks.iter().find(|t| t.id == id) {
+                Some(t) => (t.dir.clone(), t.name.clone(), t.thumb.is_some(), t.kind.clone()),
+                None => return,
+            }
+        };
+        if has_thumb || kind != "video" {
+            return;
+        }
+        let file = Path::new(&dir).join(&name);
+        if !file.exists() {
+            return;
+        }
+        let ff = match ffmpeg_exe() {
+            Some(f) => f,
+            None => return,
+        };
+        if let Some(h) = probe_height(&file) {
+            update_task(&engine, &id, |t| t.res = Some(format!("{}P", h)));
+        }
+        let out = Command::new(ff)
+            .args(["-y", "-loglevel", "error", "-ss", "3", "-i"])
+            .arg(&file)
+            .args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        if let Ok(o) = out {
+            if !o.stdout.is_empty() {
+                let b = base64::engine::general_purpose::STANDARD.encode(&o.stdout);
+                let url = format!("data:image/jpeg;base64,{}", b);
+                update_task(&engine, &id, |t| t.thumb = Some(url));
+                engine.save_tasks();
+            }
+        }
+    });
+}
+
+/* ============================ 任务刷新 ============================ */
+
+async fn aria_statuses(engine: &Engine) -> HashMap<String, Value> {
+    let keys = json!(["gid", "status", "totalLength", "completedLength", "downloadSpeed", "files", "errorMessage", "dir"]);
+    let mut map = HashMap::new();
+    if let Ok(active) = rpc(engine, "aria2.tellActive", json!([keys])).await {
+        if let Some(arr) = active.as_array() {
+            for it in arr {
+                if let Some(gid) = it.get("gid").and_then(|g| g.as_str()) {
+                    map.insert(gid.to_string(), it.clone());
+                }
+            }
+        }
+    }
+    if let Ok(waiting) = rpc(engine, "aria2.tellWaiting", json!([0, 200, keys])).await {
+        if let Some(arr) = waiting.as_array() {
+            for it in arr {
+                if let Some(gid) = it.get("gid").and_then(|g| g.as_str()) {
+                    map.insert(gid.to_string(), it.clone());
+                }
+            }
+        }
+    }
+    if let Ok(stopped) = rpc(engine, "aria2.tellStopped", json!([0, 200, keys])).await {
+        if let Some(arr) = stopped.as_array() {
+            for it in arr {
+                if let Some(gid) = it.get("gid").and_then(|g| g.as_str()) {
+                    map.insert(gid.to_string(), it.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn num_field(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(|x| x.as_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+}
+
+async fn sync_tasks(engine: &Arc<Engine>) {
+    if !engine.alive.load(Ordering::SeqCst) {
+        return;
+    }
+    if rpc(engine, "aria2.getVersion", json!([])).await.is_err() {
+        engine.alive.store(false, Ordering::SeqCst);
+        return;
+    }
+    let map = aria_statuses(engine).await;
+    let mut changed = false;
+    let mut need_thumb: Vec<String> = Vec::new();
+    {
+        let mut tasks = engine.tasks.lock().unwrap();
+        for t in tasks.iter_mut() {
+            if t.source != "aria" || t.status == "removed" {
+                continue;
+            }
+            let gid = match &t.gid {
+                Some(g) => g.clone(),
+                None => continue,
+            };
+            let info = match map.get(&gid) {
+                Some(v) => v,
+                None => {
+                    if t.status == "active" || t.status == "waiting" {
+                        t.status = "error".into();
+                        t.error = Some("引擎丢失了该任务".into());
+                        changed = true;
+                    }
+                    continue;
+                }
+            };
+            let st = info.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            let new_status = match st {
+                "active" => "active",
+                "waiting" => "waiting",
+                "paused" => "paused",
+                "complete" => "done",
+                "error" => "error",
+                "removed" => "removed",
+                _ => t.status.as_str(),
+            };
+            t.total = num_field(info, "totalLength").max(t.total.min(num_field(info, "totalLength")));
+            t.done = num_field(info, "completedLength");
+            t.speed = if new_status == "active" { num_field(info, "downloadSpeed") } else { 0 };
+            if new_status == "done" {
+                t.done = t.total.max(t.done);
+                t.speed = 0;
+            }
+            if new_status == "error" {
+                t.speed = 0;
+                t.error = info.get("errorMessage").and_then(|e| e.as_str()).map(|s| s.to_string()).or_else(|| Some("下载失败".into()));
+            }
+            if let Some(files) = info.get("files").and_then(|f| f.as_array()) {
+                if let Some(p) = files.first().and_then(|f| f.get("path")).and_then(|p| p.as_str()) {
+                    let name = base_name(p);
+                    if !name.is_empty() {
+                        t.name = name.clone();
+                        let ext = ext_of(&name);
+                        let (kind, fmt) = kind_of_ext(&ext);
+                        t.kind = kind.to_string();
+                        t.fmt = fmt;
+                    }
+                }
+            }
+            if new_status == "done" && t.kind == "video" && t.thumb.is_none() {
+                need_thumb.push(t.id.clone());
+            }
+            if t.status != new_status {
+                t.status = new_status.to_string();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        engine.save_tasks();
+    }
+    for id in need_thumb {
+        spawn_thumb(engine.clone(), id);
+    }
+}
+
+/* ============================ 命令 ============================ */
+
+async fn add_task_impl(
+    engine: &Arc<Engine>,
+    url: &str,
+    dir_override: Option<String>,
+    sel: Option<String>,
+) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("链接为空".into());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("magnet:") {
+        return Err("只支持 http/https 链接或磁力链".into());
+    }
+    {
+        let tasks = engine.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter().find(|t| t.url == url && t.status != "removed" && t.status != "error") {
+            return Ok(t.id.clone());
+        }
+    }
+    let dir = dir_override
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| engine.download_dir());
+    let _ = fs::create_dir_all(&dir);
+    let ext = ext_of(url);
+    let (kind, fmt) = kind_of_ext(&ext);
+    let use_aria = url.starts_with("magnet:") || !wants_ytdlp(url);
+
+    let id = rand_id("t");
+    let name = {
+        let n = base_name(url);
+        if n.is_empty() { url.to_string() } else { n }
+    };
+    let mut task = Task {
+        id: id.clone(),
+        name,
+        url: url.to_string(),
+        kind: kind.to_string(),
+        fmt,
+        status: "waiting".into(),
+        total: 0,
+        done: 0,
+        speed: 0,
+        dir: dir.clone(),
+        error: None,
+        res: None,
+        thumb: None,
+        segments: Vec::new(),
+        source: if use_aria { "aria".into() } else { "ytdlp".into() },
+        gid: None,
+        sel,
+        added_at: now(),
+    };
+
+    if use_aria {
+        if !engine.alive.load(Ordering::SeqCst) {
+            return Err("下载引擎未连接".into());
+        }
+        if url.starts_with("magnet:") || ext == "torrent" {
+            let gid = aria_add_torrent(engine, url, &dir).await?;
+            task.gid = Some(gid.clone());
+            task.id = gid;
+        } else {
+            let threads = engine.settings.lock().unwrap().threads;
+            let mut segs: Vec<Segment> = Vec::new();
+            let mut total_len = 0u64;
+            if let Some(p) = probe(url).await {
+                if p.ranges && p.len > 0 {
+                    if let Some(fname) = p.name.clone() {
+                        if !fname.is_empty() {
+                            task.name = fname.clone();
+                            let e = ext_of(&fname);
+                            let (k, f) = kind_of_ext(&e);
+                            task.kind = k.to_string();
+                            task.fmt = f;
+                        }
+                    }
+                    let n = slice_count(p.len, threads);
+                    for i in 0..n {
+                        let start = p.len * i as u64 / n as u64;
+                        let end = p.len * (i as u64 + 1) / n as u64 - 1;
+                        segs.push(Segment {
+                            idx: i,
+                            start,
+                            end,
+                            gid: String::new(),
+                            done: 0,
+                            total: end - start + 1,
+                            speed: 0,
+                            status: "waiting".into(),
+                        });
+                    }
+                    total_len = p.len;
+                }
+            }
+            if !segs.is_empty() {
+                task.segments = segs;
+                task.total = total_len;
+                task.source = "fast".into();
+            } else {
+                let gid = aria_add_uri(engine, url, &dir, None).await?;
+                task.gid = Some(gid.clone());
+                task.id = gid;
+                task.source = "aria".into();
+            }
+        }
+    }
+
+    engine.tasks.lock().unwrap().insert(0, task.clone());
+    engine.save_tasks();
+    if task.source == "fast" {
+        start_fast(engine.clone(), task.id.clone());
+    }
+
+    if !use_aria {
+        spawn_ytdlp(engine.clone(), id.clone());
+    }
+    Ok(task.id)
+}
+
+#[tauri::command]
+async fn add_task(
+    state: State<'_, Arc<Engine>>,
+    url: String,
+    dir: Option<String>,
+    sel: Option<String>,
+) -> Result<String, String> {
+    add_task_impl(&state, &url, dir, sel).await
+}
+
+#[tauri::command]
+async fn list_tasks(state: State<'_, Arc<Engine>>) -> Result<Vec<Task>, String> {
+    sync_tasks(&state).await;
+    Ok(state.tasks.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn pause_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let (source, gid) = {
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
+        (t.source.clone(), t.gid.clone())
+    };
+    if source == "fast" {
+        let ctl = ctl_of(&state, &id);
+        ctl.paused.store(true, Ordering::SeqCst);
+    } else if source == "aria" {
+        if let Some(gid) = gid {
+            rpc(&state, "aria2.pause", json!([gid])).await?;
+        }
+    } else if let Some(pid) = state.ytdlp_pids.lock().unwrap().remove(&id) {
+        platform::kill_pid(pid);
+    }
+    update_task(&state, &id, |t| t.status = "paused".into());
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let (source, gid) = {
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
+        (t.source.clone(), t.gid.clone())
+    };
+    if source == "fast" {
+        let ctl = ctl_of(&state, &id);
+        ctl.paused.store(false, Ordering::SeqCst);
+        if !ctl.running.load(Ordering::SeqCst) {
+            start_fast(state.inner().clone(), id.clone());
+        }
+        update_task(&state, &id, |t| {
+            t.status = "waiting".into();
+            t.error = None;
+        });
+    } else if source == "aria" {
+        if let Some(gid) = gid {
+            let _ = rpc(&state, "aria2.unpause", json!([gid])).await;
+        }
+        update_task(&state, &id, |t| t.status = "waiting".into());
+    } else {
+        update_task(&state, &id, |t| {
+            t.status = "waiting".into();
+            t.error = None;
+        });
+        spawn_ytdlp(Arc::clone(&state), id.clone());
+    }
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let (source, gid) = {
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
+        (t.source.clone(), t.gid.clone())
+    };
+    if source == "fast" {
+        let ctl = ctl_of(&state, &id);
+        ctl.cancel.store(true, Ordering::SeqCst);
+        ctl.paused.store(true, Ordering::SeqCst);
+    } else if source == "aria" {
+        if let Some(gid) = gid {
+            let _ = rpc(&state, "aria2.forceRemove", json!([gid])).await;
+        }
+    } else if let Some(pid) = state.ytdlp_pids.lock().unwrap().remove(&id) {
+        platform::kill_pid(pid);
+    }
+    update_task(&state, &id, |t| {
+        t.status = "removed".into();
+        t.speed = 0;
+    });
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn restore_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let url = {
+        let tasks = state.tasks.lock().unwrap();
+        tasks.iter().find(|t| t.id == id).map(|t| t.url.clone()).ok_or("任务不存在")?
+    };
+    state.tasks.lock().unwrap().retain(|t| t.id != id);
+    add_task_impl(&state, &url, None, None).await?;
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn purge_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    if let Some(ctl) = state.ctls.lock().unwrap().remove(&id) {
+        ctl.cancel.store(true, Ordering::SeqCst);
+    }
+    state.tasks.lock().unwrap().retain(|t| t.id != id);
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_completed(state: State<'_, Arc<Engine>>) -> Result<(), String> {
+    state.tasks.lock().unwrap().retain(|t| t.status != "done");
+    if state.alive.load(Ordering::SeqCst) {
+        let _ = rpc(&state, "aria2.purgeDownloadResult", json!([])).await;
+    }
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn pause_all(state: State<'_, Arc<Engine>>) -> Result<(), String> {
+    if state.alive.load(Ordering::SeqCst) {
+        let _ = rpc(&state, "aria2.pauseAll", json!([])).await;
+    }
+    let pids: Vec<u32> = state.ytdlp_pids.lock().unwrap().drain().map(|(_, p)| p).collect();
+    for pid in pids {
+        platform::kill_pid(pid);
+    }
+    let fast_ids: Vec<String> = {
+        let mut tasks = state.tasks.lock().unwrap();
+        let mut ids = Vec::new();
+        for t in tasks.iter_mut() {
+            if ["active", "waiting", "paused"].contains(&t.status.as_str()) && t.source == "fast" {
+                ids.push(t.id.clone());
+            }
+            if ["active", "waiting"].contains(&t.status.as_str()) {
+                t.status = "paused".into();
+                t.speed = 0;
+            }
+        }
+        ids
+    };
+    for id in fast_ids {
+        let ctl = ctl_of(&state, &id);
+        ctl.paused.store(true, Ordering::SeqCst);
+    }
+    state.save_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_all(state: State<'_, Arc<Engine>>) -> Result<(), String> {
+    if state.alive.load(Ordering::SeqCst) {
+        let _ = rpc(&state, "aria2.unpauseAll", json!([])).await;
+    }
+    let paused: Vec<String> = {
+        let tasks = state.tasks.lock().unwrap();
+        tasks.iter().filter(|t| t.status == "paused" && t.source == "ytdlp").map(|t| t.id.clone()).collect()
+    };
+    for id in paused {
+        update_task(&state, &id, |t| t.status = "waiting".into());
+        spawn_ytdlp(Arc::clone(&state), id);
+    }
+    let fast_ids: Vec<String> = {
+        let tasks = state.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .filter(|t| t.status == "paused" && t.source == "fast")
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    for id in fast_ids {
+        let ctl = ctl_of(&state, &id);
+        ctl.paused.store(false, Ordering::SeqCst);
+        if !ctl.running.load(Ordering::SeqCst) {
+            start_fast(state.inner().clone(), id.clone());
+        }
+    }
+    {
+        let mut tasks = state.tasks.lock().unwrap();
+        for t in tasks.iter_mut() {
+            if t.status == "paused" && (t.source == "aria" || t.source == "fast") {
+                t.status = "waiting".into();
+            }
+        }
+    }
+    state.save_tasks();
+    Ok(())
+}
+
+fn open_path(p: &str) {
+    platform::open_path(p);
+}
+
+#[tauri::command]
+fn toggle_maximize(window: tauri::Window) -> Result<bool, String> {
+    let maxed = window.is_maximized().map_err(|e| e.to_string())?;
+    if maxed {
+        window.unmaximize().map_err(|e| e.to_string())?;
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+    }
+    Ok(!maxed)
+}
+
+#[tauri::command]
+fn open_task_dir(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let (dir, name) = {
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
+        (t.dir.clone(), t.name.clone())
+    };
+    let full = Path::new(&dir).join(&name);
+    if full.exists() {
+        platform::reveal_in_folder(&full);
+    } else {
+        open_path(&dir);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_task_file(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let (dir, name) = {
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
+        (t.dir.clone(), t.name.clone())
+    };
+    let full = Path::new(&dir).join(&name);
+    if !full.exists() {
+        return Err("文件还没下载好".into());
+    }
+    open_path(full.to_string_lossy().as_ref());
+    Ok(())
+}
+
+#[tauri::command]
+fn write_clipboard(text: String) -> Result<(), String> {
+    platform::write_clipboard(&text)
+}
+
+#[tauri::command]
+fn open_download_dir(state: State<'_, Arc<Engine>>) -> Result<(), String> {
+    open_path(&state.download_dir());
+    Ok(())
+}
+
+#[tauri::command]
+async fn stats(state: State<'_, Arc<Engine>>) -> Result<Stats, String> {
+    let mut download = 0u64;
+    let mut upload = 0u64;
+    if state.alive.load(Ordering::SeqCst) {
+        if let Ok(gs) = rpc(&state, "aria2.getGlobalStat", json!([])).await {
+            download = num_field(&gs, "downloadSpeed");
+            upload = num_field(&gs, "uploadSpeed");
+            state.alive.store(true, Ordering::SeqCst);
+        }
+    }
+    let fast_speed: u64 = {
+        let tasks = state.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .filter(|t| t.status == "active" && !t.segments.is_empty())
+            .map(|t| t.speed)
+            .sum()
+    };
+    download = download.max(fast_speed);
+    let dir = state.download_dir();
+    let (total, free) = disk_usage(Path::new(&dir));
+    Ok(Stats {
+        download_speed: download,
+        upload_speed: upload,
+        free_space: free,
+        total_space: total,
+        used_space: total.saturating_sub(free),
+        engine: state.alive.load(Ordering::SeqCst),
+        ytdlp: state.ytdlp_exe().is_some(),
+        sniff_port: 17890,
+        dir,
+    })
+}
+
+fn disk_usage(p: &Path) -> (u64, u64) {
+    platform::disk_usage(p)
+}
+
+#[tauri::command]
+fn list_sniff(state: State<'_, Arc<Engine>>) -> Vec<SniffItem> {
+    state.sniff.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn add_sniff_task(state: State<'_, Arc<Engine>>, id: String) -> Result<String, String> {
+    let url = {
+        let sniff = state.sniff.lock().unwrap();
+        sniff.iter().find(|s| s.id == id).map(|s| s.url.clone()).ok_or("资源不存在")?
+    };
+    add_task_impl(&state, &url, None, None).await
+}
+
+#[tauri::command]
+fn clear_sniff(state: State<'_, Arc<Engine>>) {
+    state.sniff.lock().unwrap().clear();
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Quality {
+    id: String,
+    label: String,
+    size: u64,
+    height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Analysis {
+    ok: bool,
+    name: String,
+    size: u64,
+    fmt: String,
+    kind: String,
+    height: Option<u32>,
+    source: String,
+    qualities: Vec<Quality>,
+    error: Option<String>,
+}
+
+fn fps_text(fps: f32) -> &'static str {
+    if fps >= 50.0 {
+        "60fps"
+    } else if fps >= 25.0 {
+        "30fps"
+    } else if fps > 0.0 {
+        "24fps"
+    } else {
+        ""
+    }
+}
+
+async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["-J", "--no-warnings", "--no-playlist", "--skip-download", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.ok()?.ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+    let formats = v.get("formats").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+    let mut qs: Vec<(u32, f32, String, String, u64)> = Vec::new();
+    for f in formats.iter() {
+        let vcodec = f.get("vcodec").and_then(|x| x.as_str()).unwrap_or("none");
+        if vcodec == "none" {
+            continue;
+        }
+        let h = f.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if h == 0 {
+            continue;
+        }
+        let fps = f.get("fps").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        let ext = f.get("ext").and_then(|x| x.as_str()).unwrap_or("mp4").to_string();
+        let id = f.get("format_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let size = f
+            .get("filesize")
+            .and_then(|x| x.as_u64())
+            .or_else(|| f.get("filesize_approx").and_then(|x| x.as_u64()))
+            .unwrap_or(0);
+        qs.push((h, fps, id, ext, size));
+    }
+    qs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.4.cmp(&a.4))
+    });
+    let mut uniq: Vec<(u32, f32, String, String, u64)> = Vec::new();
+    for q in qs {
+        if !uniq.iter().any(|u| u.0 == q.0 && (u.1 - q.1).abs() < 1.0) {
+            uniq.push(q);
+        }
+    }
+    uniq.truncate(6);
+    if uniq.is_empty() {
+        return None;
+    }
+    let best = uniq[0].clone();
+    let ext = best.3.clone();
+    let name = if title.is_empty() { format!("{}.{}", base_name(url), ext) } else { format!("{}.{}", title, ext) };
+    let qualities: Vec<Quality> = uniq
+        .iter()
+        .map(|(h, fps, id, ext, size)| Quality {
+            id: id.clone(),
+            label: format!("{}p {} · {}", h, fps_text(*fps), ext.to_uppercase()),
+            size: *size,
+            height: *h,
+        })
+        .collect();
+    let kind = if matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "flac" | "wav") { "audio" } else { "video" };
+    Some(Analysis {
+        ok: true,
+        name,
+        size: best.4,
+        fmt: ext.to_uppercase(),
+        kind: kind.into(),
+        height: Some(best.0),
+        source: "ytdlp".into(),
+        qualities,
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analysis, String> {
+    let url = url.trim().to_string();
+    let err = |msg: &str| Analysis {
+        ok: false,
+        name: String::new(),
+        size: 0,
+        fmt: String::new(),
+        kind: String::new(),
+        height: None,
+        source: String::new(),
+        qualities: Vec::new(),
+        error: Some(msg.to_string()),
+    };
+    if url.is_empty() {
+        return Ok(err("链接为空"));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("magnet:") {
+        return Ok(err("只支持 http/https 或磁力链"));
+    }
+    if url.starts_with("magnet:") {
+        let mut name = "磁力任务".to_string();
+        for part in url.split('&') {
+            if let Some(dn) = part.strip_prefix("dn=") {
+                if !dn.is_empty() {
+                    name = dn.replace('+', " ");
+                }
+            }
+        }
+        return Ok(Analysis {
+            ok: true,
+            name,
+            size: 0,
+            fmt: "BT".into(),
+            kind: "torrent".into(),
+            height: None,
+            source: "aria".into(),
+            qualities: Vec::new(),
+            error: None,
+        });
+    }
+
+    // 视频站点 / m3u8 交给 yt-dlp 先解析，拿到标题、清晰度和体积
+    if wants_ytdlp(&url) {
+        if let Some(exe) = state.ytdlp_exe() {
+            if let Some(a) = ytdlp_analysis(exe, &url).await {
+                return Ok(a);
+            }
+        }
+    }
+
+    let ext = ext_of(&url);
+    let (kind, fmt) = kind_of_ext(&ext);
+    let mut name = base_name(&url);
+    let mut size = 0u64;
+    if let Some(p) = probe(&url).await {
+        if let Some(n) = p.name.clone() {
+            if !n.is_empty() {
+                name = n;
+            }
+        }
+        size = p.len;
+    }
+    if name.is_empty() {
+        name = url.clone();
+    }
+    let name_ext = ext_of(&name);
+    let final_ext = if name_ext.is_empty() { ext.clone() } else { name_ext };
+    let (k, f) = if final_ext.is_empty() { (kind, fmt) } else { kind_of_ext(&final_ext) };
+    Ok(Analysis {
+        ok: true,
+        name,
+        size,
+        fmt: f,
+        kind: k.into(),
+        height: None,
+        source: "http".into(),
+        qualities: Vec::new(),
+        error: None,
+    })
+}
+
+#[tauri::command]
+fn pick_dir(state: State<'_, Arc<Engine>>) -> Result<String, String> {
+    platform::pick_dir(&state.download_dir())
+}
+
+#[tauri::command]
+fn clipboard_text() -> Result<String, String> {
+    platform::clipboard_text()
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, Arc<Engine>>) -> Settings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn set_settings(
+    state: State<'_, Arc<Engine>>,
+    dir: Option<String>,
+    concurrency: Option<u32>,
+    limit: Option<u32>,
+    threads: Option<u32>,
+) -> Result<Settings, String> {
+    {
+        let mut s = state.settings.lock().unwrap();
+        if let Some(d) = dir {
+            let d = d.trim().to_string();
+            if !d.is_empty() {
+                let _ = fs::create_dir_all(&d);
+                s.dir = d;
+            }
+        }
+        if let Some(c) = concurrency {
+            s.concurrency = c.clamp(1, 8);
+        }
+        if let Some(l) = limit {
+            s.limit = l;
+        }
+        if let Some(t) = threads {
+            s.threads = t.clamp(1, 16);
+        }
+    }
+    {
+        let s = state.settings.lock().unwrap().clone();
+        *state.permits.lock().unwrap() = Arc::new(tokio::sync::Semaphore::new(s.concurrency.clamp(1, 8) as usize));
+        state.limiter.set_mbps(s.limit);
+    }
+    if state.alive.load(Ordering::SeqCst) {
+        let s = state.settings.lock().unwrap().clone();
+        let opts = json!({
+            "max-concurrent-downloads": s.concurrency.to_string(),
+            "max-overall-download-limit": (s.limit as u64 * 1024).to_string() + "K",
+        });
+        let _ = rpc(&state, "aria2.changeGlobalOption", json!([opts])).await;
+    }
+    state.save_settings();
+    Ok(state.settings.lock().unwrap().clone())
+}
+
+#[tauri::command]
+fn copy_extension_path(app: AppHandle, state: State<'_, Arc<Engine>>) -> Result<String, String> {
+    let src = extension_dir();
+    let dst = state.data_dir.join("extension");
+    if src.exists() {
+        copy_dir(&src, &dst).map_err(|e| e.to_string())?;
+    }
+    let path = dst.to_string_lossy().to_string();
+    let _ = platform::write_clipboard(&path);
+    open_path(&path);
+    let _ = app;
+    Ok(path)
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+/* ============================ 路径与初始化 ============================ */
+
+/// 兼容两种目录结构：仓库根即应用目录（src-tauri/../extension），
+/// 或老工作区的 tauri/ 子目录（src-tauri/../../extension）。
+fn extension_dir() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let up1 = manifest.parent().map(|p| p.join("extension")).unwrap_or_default();
+    if up1.exists() {
+        return up1;
+    }
+    manifest.parent().and_then(|p| p.parent()).map(|p| p.join("extension")).unwrap_or(up1)
+}
+
+fn project_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf()).unwrap_or_default().parent().map(|p| p.to_path_buf()).unwrap_or_default()
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+fn bin_dir() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("FastSave").join("bin")
+    } else if cfg!(target_os = "macos") {
+        home_dir().join("Library/Application Support/FastSave/bin")
+    } else {
+        home_dir().join(".config/FastSave/bin")
+    }
+}
+
+fn default_download_dir() -> PathBuf {
+    home_dir().join("Downloads")
+}
+
+fn ensure_aria(handle: &AppHandle) -> Option<PathBuf> {
+    let dir = bin_dir();
+    let _ = fs::create_dir_all(&dir);
+    let name = if cfg!(windows) { "aria2c.exe" } else { "aria2c" };
+    let target = dir.join(name);
+    if target.exists() {
+        return Some(target);
+    }
+    // 仓库不带二进制：优先随包资源，其次工程内占位目录，最后 PATH
+    let res_name = if cfg!(windows) { "bin/aria2c.exe" } else { "bin/aria2c" };
+    let candidates = [
+        handle.path().resolve(res_name, tauri::path::BaseDirectory::Resource).ok(),
+        Some(project_dir().join("tauri/src-tauri/resources").join(name)),
+        Some(project_dir().join("src-tauri/resources").join(name)),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if c.exists() {
+            if fs::copy(&c, &target).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+                }
+                return Some(target);
+            }
+        }
+    }
+    platform::tool_exe("aria2c")
+}
+
+/* ============================ 嗅探服务 ============================ */
+
+fn start_sniff_server(engine: Arc<Engine>) {
+    std::thread::spawn(move || {
+        let server = match tiny_http::Server::http("127.0.0.1:17890") {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("嗅探端口不可用: {e}");
+                return;
+            }
+        };
+        for mut req in server.incoming_requests() {
+            let url_path = req.url().to_string();
+            let token = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("X-DL-Token"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            if !url_path.starts_with("/sniff") {
+                let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                continue;
+            }
+            if token != "fastsave-local" {
+                let _ = req.respond(tiny_http::Response::from_string("{\"ok\":false}").with_status_code(403));
+                continue;
+            }
+            let mut body = String::new();
+            let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let src = parsed.get("src").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let page = parsed.get("pageUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if src.is_empty() && page.is_empty() {
+                let _ = req.respond(tiny_http::Response::from_string("{\"ok\":false,\"error\":\"缺少链接\"}").with_status_code(400));
+                continue;
+            }
+            let target = if src.is_empty() { page.clone() } else { src.clone() };
+            {
+                let mut sniff = engine.sniff.lock().unwrap();
+                sniff.insert(0, SniffItem { id: rand_id("s"), title: if title.is_empty() { target.clone() } else { title }, url: target.clone(), kind: "video".into(), page, at: now() });
+            }
+            let eng = engine.clone();
+            let t = target.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = add_task_impl(&eng, &t, None, None).await;
+            });
+            let _ = req.respond(
+                tiny_http::Response::from_string("{\"ok\":true}").with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+                ),
+            );
+        }
+    });
+}
+
+/* ============================ 入口 ============================ */
+
+static INSTANCE_LOCK: std::sync::OnceLock<std::net::TcpListener> = std::sync::OnceLock::new();
+
+pub fn run() {
+    // 单实例锁：17899 端口被占用说明已有实例在跑
+    match std::net::TcpListener::bind(("127.0.0.1", 17899)) {
+        Ok(l) => {
+            let _ = INSTANCE_LOCK.set(l);
+        }
+        Err(_) => {
+            eprintln!("FastSave 已在运行，忽略本次启动");
+            return;
+        }
+    }
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let aria = ensure_aria(&handle);
+            let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
+            fs::create_dir_all(&data_dir).ok();
+
+            let mut settings: Settings = fs::read_to_string(data_dir.join("settings.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            if settings.dir.is_empty() {
+                settings.dir = default_download_dir().to_string_lossy().to_string();
+            }
+            let mut tasks: Vec<Task> = fs::read_to_string(data_dir.join("tasks.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            // 重启后 aria2 的 gid 全部失效：未完成的分片任务统一置为暂停，恢复时重新发起
+            for t in tasks.iter_mut() {
+                if !t.segments.is_empty()
+                    && matches!(t.status.as_str(), "active" | "waiting" | "merging")
+                {
+                    t.status = "paused".into();
+                    t.speed = 0;
+                    for seg in t.segments.iter_mut() {
+                        seg.speed = 0;
+                        if seg.status != "done" {
+                            seg.status = "paused".into();
+                        }
+                    }
+                }
+                if !t.segments.is_empty()
+                    && matches!(t.status.as_str(), "active" | "waiting")
+                {
+                    t.status = "paused".into();
+                }
+            }
+
+            let conc = settings.concurrency;
+            let engine = Arc::new(Engine {
+                port: free_port(),
+                secret: rand_id("fs"),
+                client: reqwest::Client::builder().timeout(Duration::from_secs(6)).build().unwrap(),
+                tasks: Mutex::new(tasks),
+                sniff: Mutex::new(Vec::new()),
+                settings: Mutex::new(settings),
+                aria: Mutex::new(None),
+                ytdlp_pids: Mutex::new(HashMap::new()),
+                alive: AtomicBool::new(false),
+                bin_dir: aria.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_else(bin_dir),
+                data_dir: data_dir.clone(),
+                ctls: Mutex::new(HashMap::new()),
+                permits: Mutex::new(Arc::new(tokio::sync::Semaphore::new(
+                    conc.clamp(1, 8) as usize,
+                ))),
+                limiter: Arc::new(Limiter::new()),
+            });
+            engine.limiter.set_mbps(engine.settings.lock().unwrap().limit);
+
+
+            if aria.is_some() {
+                if let Err(e) = start_aria2(&engine) {
+                    eprintln!("aria2 启动失败: {e}");
+                }
+            } else {
+                eprintln!("未找到 aria2c：BT/磁力与无 Range 直链将不可用，可放入 bin 目录或 PATH");
+            }
+            app.manage(engine.clone());
+            start_sniff_server(engine.clone());
+
+            let eng = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                wait_aria(&eng).await;
+                let mut last = Instant::now();
+                loop {
+                    sync_tasks(&eng).await;
+                    if last.elapsed() > Duration::from_secs(10) {
+                        eng.save_tasks();
+                        last = Instant::now();
+                    }
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            add_task,
+            analyze_url,
+            pick_dir,
+            clipboard_text,
+            list_tasks,
+            pause_task,
+            resume_task,
+            remove_task,
+            restore_task,
+            purge_task,
+            clear_completed,
+            pause_all,
+            resume_all,
+            open_task_dir,
+            open_task_file,
+            write_clipboard,
+            open_download_dir,
+            stats,
+            list_sniff,
+            add_sniff_task,
+            clear_sniff,
+            get_settings,
+            set_settings,
+            copy_extension_path,
+            toggle_maximize
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building FastSave")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Arc<Engine>>() {
+                    if let Some(mut child) = state.aria.lock().unwrap().take() {
+                        let _ = child.kill();
+                    }
+                }
+            }
+        });
+}

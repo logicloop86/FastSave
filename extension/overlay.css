@@ -1,0 +1,15 @@
+.__dl_btn{position:fixed;z-index:2147483646;padding:6px 12px;border-radius:8px;
+font:600 13px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;color:#fff;background:rgba(20,24,34,.88);
+border:1px solid rgba(120,160,255,.5);cursor:pointer;backdrop-filter:blur(4px);box-shadow:0 2px 10px rgba(0,0,0,.4);
+opacity:.92;transition:opacity .15s,transform .15s;user-select:none;pointer-events:auto}
+.__dl_btn:hover{opacity:1;transform:translateY(-1px);background:rgba(40,80,180,.92)}
+.__dl_btn.__dl_busy{background:rgba(60,60,80,.92);cursor:default}
+.__dl_toast{position:fixed;z-index:2147483647;right:18px;bottom:18px;padding:9px 14px;border-radius:9px;
+background:rgba(16,20,28,.95);color:#dfe7f5;border:1px solid rgba(120,160,255,.35);font:500 13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+box-shadow:0 6px 24px rgba(0,0,0,.4)}
+.__dl_corner{position:fixed;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;
+z-index:2147483645;display:flex;align-items:center;justify-content:center;
+font:700 12px/1 "Segoe UI","Microsoft YaHei",sans-serif;color:#fff;
+background:linear-gradient(135deg,#2f6bff,#7c5cff);opacity:.55;cursor:pointer;
+box-shadow:0 4px 14px rgba(0,0,0,.25);transition:opacity .15s,transform .15s;user-select:none}
+.__dl_corner:hover{opacity:1;transform:translateY(-1px)}

@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Shadow DOM 测试</title>
+<style>body{background:#0f1218;color:#d7dce6;font-family:"Microsoft YaHei",sans-serif;padding:26px}
+h2{font-size:18px;margin-bottom:6px}p{color:#8b96a9;font-size:13px;margin-bottom:18px}
+.wrap{width:700px;border-radius:12px;overflow:hidden;background:#000;position:relative}
+video{width:100%;display:block}</style></head><body>
+<h2>Shadow DOM 里的 video</h2>
+<p>这个 video 被包在 open shadow root 里，普通 querySelectorAll('video') 抓不到。右上角应该出现按钮，右下角应该有 DL 圆钮。</p>
+<pre style="color:#4a5568;font-size:11px">&lt;x-player&gt; => attachShadow({mode:'open'}).innerHTML = '&lt;video ...&gt;'</pre>
+<div id="host"></div>
+<script>
+class XPlayer extends HTMLElement {
+  connectedCallback(){
+    const root = this.attachShadow({mode:'open'});
+    root.innerHTML = '<div class="wrap"><video controls autoplay muted loop src="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"></video></div>';
+  }
+}
+customElements.define('x-player', XPlayer);
+document.getElementById('host').innerHTML = '<x-player></x-player>';
+</script>
+</body></html>

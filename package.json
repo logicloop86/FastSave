@@ -1,0 +1,13 @@
+{
+  "name": "fastsave-desktop",
+  "private": true,
+  "version": "0.4.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "preview": "open ui/index.html"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.5"
+  }
+}
