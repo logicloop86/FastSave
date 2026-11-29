@@ -113,7 +113,9 @@ function segBar(t) {
         const run = sg.status === 'active';
         const err = sg.status === 'error';
         const cls = ok ? 'ok' : err ? 'err' : run ? 'run' : 'seg';
-        return `<span class="seg ${cls}" title="分片 ${sg.idx + 1}"></span>`;
+        const inner = ok ? 100 : sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0;
+        const tip = `分片 ${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}`;
+        return `<span class="seg ${cls}" title="${tip}"><i style="width:${inner.toFixed(1)}%"></i></span>`;
       }).join('')}</div>`,
       pct: p,
     };

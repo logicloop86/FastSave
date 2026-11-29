@@ -132,6 +132,8 @@ pub struct Engine {
     pub ctls: Mutex<HashMap<String, Arc<Ctl>>>,
     pub permits: Mutex<Arc<tokio::sync::Semaphore>>,
     pub limiter: Arc<Limiter>,
+    /// 上次把进度落盘的时间（断点续传：掉电/崩溃后最多丢几秒进度）
+    pub last_save: Mutex<Option<Instant>>,
 }
 
 impl Engine {
@@ -268,7 +270,15 @@ async fn rpc(engine: &Engine, method: &str, params: Value) -> Result<Value, Stri
 }
 
 async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>) -> Result<String, String> {
-    let mut opts = json!({ "dir": dir });
+    // 每个任务按当前「线程」设置切片，4 线程就是 4 个分片
+    let threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
+    let mut opts = json!({
+        "dir": dir,
+        "split": threads.to_string(),
+        "max-connection-per-server": threads.to_string(),
+        "min-split-size": "1M",
+        "continue": "true",
+    });
     if let Some(r) = referer {
         if !r.is_empty() {
             opts["referer"] = json!(r);
@@ -382,7 +392,8 @@ fn slice_count(len: u64, threads: u32) -> u32 {
     if len < 1024 * 1024 {
         return 1;
     }
-    let by_size = (len / (4 * 1024 * 1024)).max(2) as u32;
+    // 切片数 = 线程数（每片至少 1MB），4 线程就是 4 个切片动画
+    let by_size = (len / (1024 * 1024)).max(2) as u32;
     threads.clamp(1, 16).min(by_size).max(1)
 }
 
@@ -442,11 +453,27 @@ fn ctl_of(engine: &Engine, id: &str) -> Arc<Ctl> {
 
 fn start_fast(engine: Arc<Engine>, id: String) {
     let ctl = ctl_of(&engine, &id);
-    let was_running = ctl.running.swap(true, Ordering::SeqCst);
     ctl.paused.store(false, Ordering::SeqCst);
-    if was_running {
+    if ctl.running.load(Ordering::SeqCst) {
+        // 上一次「暂停」还在收尾：等它真正退出后再启动，避免重复写入同一个文件
+        let eng = engine.clone();
+        let ctl2 = ctl.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..80 {
+                if !ctl2.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if ctl2.running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            ctl2.cancel.store(false, Ordering::SeqCst);
+            run_task(eng, id, ctl2).await;
+        });
         return;
     }
+    ctl.running.store(true, Ordering::SeqCst);
     ctl.cancel.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         run_task(engine, id, ctl).await;
@@ -466,22 +493,35 @@ fn seg_mark(engine: &Engine, id: &str, idx: u32, status: &str) {
 }
 
 fn seg_advance(engine: &Engine, id: &str, idx: u32, add: u64, speed: u64) {
-    let mut tasks = engine.tasks.lock().unwrap();
-    if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-        let mut sum = 0u64;
-        let mut spd = 0u64;
-        for sg in t.segments.iter_mut() {
-            if sg.idx == idx {
-                sg.done = (sg.done + add).min(sg.total);
-                sg.speed = speed;
-                sg.status = "active".into();
+    {
+        let mut tasks = engine.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            let mut sum = 0u64;
+            let mut spd = 0u64;
+            for sg in t.segments.iter_mut() {
+                if sg.idx == idx {
+                    sg.done = (sg.done + add).min(sg.total);
+                    sg.speed = speed;
+                    sg.status = "active".into();
+                }
+                sum += sg.done;
+                spd += sg.speed;
             }
-            sum += sg.done;
-            spd += sg.speed;
+            t.done = sum;
+            t.speed = spd;
+            t.status = "active".into();
         }
-        t.done = sum;
-        t.speed = spd;
-        t.status = "active".into();
+    }
+    // 断点续传：每 3 秒把分片进度落盘，进程被杀也最多回退几秒
+    if engine
+        .last_save
+        .lock()
+        .unwrap()
+        .map(|t| t.elapsed().as_secs() >= 3)
+        .unwrap_or(true)
+    {
+        *engine.last_save.lock().unwrap() = Some(Instant::now());
+        engine.save_tasks();
     }
 }
 
@@ -528,24 +568,29 @@ async fn run_seg(
         let req = client.get(&url).header("Range", format!("bytes={}-{}", from, end));
         let res = match req.send().await {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
+                // 网络类错误：退避重试，不放弃（暂停/取消随时可打断）
                 fails += 1;
-                if fails > 6 {
-                    seg_mark(&engine, &id, idx, "error");
+                if fails > 200 {
+                    let msg = format!("连接失败：{}", e);
+                    seg_mark_err(&engine, &id, idx, &msg);
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::time::sleep(Duration::from_millis(retry_wait(fails))).await;
                 continue;
             }
         };
         let st = res.status().as_u16();
         if st != 206 && !(st == 200 && done == 0) {
+            // 4xx（除超时/限流）视为链接失效，重试无意义；5xx 与 429 继续退避重试
+            let permanent = (400..500).contains(&st) && st != 408 && st != 429;
             fails += 1;
-            if fails > 6 {
-                seg_mark(&engine, &id, idx, "error");
+            if permanent || fails > 200 {
+                let msg = format!("服务器返回 HTTP {}，重试已停止", st);
+                seg_mark_err(&engine, &id, idx, &msg);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            tokio::time::sleep(Duration::from_millis(retry_wait(fails))).await;
             continue;
         }
         let mut file = match std::fs::OpenOptions::new().write(true).open(&path) {
@@ -576,6 +621,7 @@ async fn run_seg(
             }
             done += n;
             spd_bytes += n;
+            fails = 0; // 有数据进来就重置重试计数
             if spd_start.elapsed().as_millis() >= 900 {
                 let secs = spd_start.elapsed().as_secs_f64().max(0.2);
                 speed = (spd_bytes as f64 / secs) as u64;
@@ -593,14 +639,32 @@ async fn run_seg(
             seg_mark(&engine, &id, idx, "done");
             return;
         }
-        // 断开/未读完：重试
+        // 连接中途断开：退避重试，已有进度保留
         fails += 1;
-        if fails > 8 {
-            seg_mark(&engine, &id, idx, "error");
+        if fails > 200 {
+            seg_mark_err(&engine, &id, idx, "连接多次中断，重试已停止");
             return;
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(retry_wait(fails))).await;
     }
+}
+
+/// 失败重试的退避间隔：0.5s 起翻倍，封顶 10s
+fn retry_wait(fails: u32) -> u64 {
+    (600u64.saturating_mul(1u64 << fails.min(4))).min(10_000)
+}
+
+/// 给分片打上 error 并记录可读原因
+fn seg_mark_err(engine: &Engine, id: &str, idx: u32, msg: &str) {
+    let mut tasks = engine.tasks.lock().unwrap();
+    if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+        if let Some(sg) = t.segments.iter_mut().find(|s| s.idx == idx) {
+            sg.status = "error".into();
+        }
+        t.error = Some(msg.to_string());
+    }
+    drop(tasks);
+    engine.save_tasks();
 }
 
 async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
@@ -777,17 +841,27 @@ fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
     let port = engine.port;
     let concurrency = engine.settings.lock().unwrap().concurrency;
     let limit = engine.settings.lock().unwrap().limit;
+    let threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
     let mut cmd = Command::new(&exe);
     cmd.args([
         "--enable-rpc",
         &format!("--rpc-listen-port={port}"),
         "--rpc-listen-all=false",
         &format!("--rpc-secret={}", engine.secret),
+        // 断点续传：文件已下载部分直接续上
         "--continue=true",
+        "--auto-file-renaming=false",
+        "--auto-save-interval=5",
         &format!("--max-concurrent-downloads={concurrency}"),
-        "--split=16",
-        "--max-connection-per-server=16",
+        // 切片数跟随「线程」设置，保证 4 线程就是 4 片
+        &format!("--split={threads}"),
+        &format!("--max-connection-per-server={threads}"),
         "--min-split-size=1M",
+        // 连接失败自动重试：最长等待 25 秒，失败间隔 2 秒，最多 30 次
+        "--max-tries=30",
+        "--retry-wait=2",
+        "--timeout=25",
+        "--connect-timeout=10",
         "--file-allocation=none",
         "--summary-interval=0",
         "--quiet=true",
@@ -844,6 +918,17 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
         "--no-color",
         "--no-playlist",
         "--no-simulate",
+        // 断点续传 + 连接失败自动重试
+        "--continue",
+        "--part",
+        "--retries",
+        "20",
+        "--fragment-retries",
+        "20",
+        "--retry-sleep",
+        "2",
+        "--socket-timeout",
+        "25",
         "--progress-template",
         "dl:[FS]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
         "-o",
@@ -1342,10 +1427,33 @@ async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
             t.error = None;
         });
     } else if source == "aria" {
-        if let Some(gid) = gid {
-            let _ = rpc(&state, "aria2.unpause", json!([gid])).await;
+        let unpaused = match &gid {
+            Some(g) => rpc(&state, "aria2.unpause", json!([g])).await.is_ok(),
+            None => false,
+        };
+        if unpaused {
+            update_task(&state, &id, |t| {
+                t.status = "waiting".into();
+                t.error = None;
+            });
+        } else {
+            // 应用重启后 aria2 的 gid 已失效：重新入队，--continue=true 会按已有文件体积续传
+            let (url, dir) = {
+                let tasks = state.tasks.lock().unwrap();
+                match tasks.iter().find(|t| t.id == id) {
+                    Some(t) => (t.url.clone(), t.dir.clone()),
+                    None => return Err("任务不存在".into()),
+                }
+            };
+            let new_gid = aria_add_uri(&state, &url, &dir, None).await.map_err(|e| {
+                format!("引擎里已找不到该任务，重新入队失败：{e}")
+            })?;
+            update_task(&state, &id, |t| {
+                t.gid = Some(new_gid);
+                t.status = "waiting".into();
+                t.error = None;
+            });
         }
-        update_task(&state, &id, |t| t.status = "waiting".into());
     } else {
         update_task(&state, &id, |t| {
             t.status = "waiting".into();
@@ -2199,6 +2307,7 @@ pub fn run() {
                     conc.clamp(1, 8) as usize,
                 ))),
                 limiter: Arc::new(Limiter::new()),
+                last_save: Mutex::new(None),
             });
             engine.limiter.set_mbps(engine.settings.lock().unwrap().limit);
 
@@ -2270,3 +2379,160 @@ pub fn run() {
 }
 
 
+
+/* ============================ 断点续传回归测试 ============================ */
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use std::io::{Read as IoRead, Write as IoWrite};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    /// 极简 Range 服务器：每 16KB 睡 3ms，方便中途暂停
+    fn serve_stream(mut s: std::net::TcpStream, data: Arc<Vec<u8>>, sent: Arc<AtomicU64>) {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while s.read(&mut b).is_ok() {
+            head.push(b[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head);
+        let mut from = 0usize;
+        let mut to = data.len().saturating_sub(1);
+        for line in text.lines() {
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                let mut it = v.split('-');
+                from = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                to = it.next().unwrap_or("").trim().parse().unwrap_or(to);
+            }
+        }
+        to = to.min(data.len().saturating_sub(1));
+        if from > to {
+            let _ = s.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        let len = to - from + 1;
+        let hdr = format!(
+            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            from, to, data.len(), len
+        );
+        let _ = s.write_all(hdr.as_bytes());
+        let mut pos = from;
+        while pos <= to {
+            let n = (to - pos + 1).min(16 * 1024);
+            if s.write_all(&data[pos..pos + n]).is_err() {
+                return;
+            }
+            sent.fetch_add(n as u64, Ordering::SeqCst);
+            pos += n;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn test_engine(dir: &Path, task: Task) -> Arc<Engine> {
+        Arc::new(Engine {
+            port: 0,
+            secret: "test".into(),
+            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
+            tasks: Mutex::new(vec![task]),
+            sniff: Mutex::new(Vec::new()),
+            settings: Mutex::new(Settings { dir: dir.to_string_lossy().to_string(), concurrency: 2, limit: 0.0, threads: 2 }),
+            aria: Mutex::new(None),
+            ytdlp_pids: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(false),
+            bin_dir: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            ctls: Mutex::new(HashMap::new()),
+            permits: Mutex::new(Arc::new(tokio::sync::Semaphore::new(2))),
+            limiter: Arc::new(Limiter::new()),
+            last_save: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn pause_then_resume_keeps_progress() {
+        let dir = std::env::temp_dir().join(format!("fs-resume-{}", rand_id("t")));
+        let _ = fs::create_dir_all(&dir);
+        let size = 8 * 1024 * 1024usize;
+        let mut buf = vec![0u8; size];
+        for (i, x) in buf.iter_mut().enumerate() {
+            *x = (i % 251) as u8;
+        }
+        let data = Arc::new(buf);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(AtomicU64::new(0));
+        {
+            let d = data.clone();
+            let s = sent.clone();
+            std::thread::spawn(move || {
+                for st in listener.incoming().flatten() {
+                    let d2 = d.clone();
+                    let s2 = s.clone();
+                    std::thread::spawn(move || serve_stream(st, d2, s2));
+                }
+            });
+        }
+
+        let segs = vec![
+            Segment { idx: 0, start: 0, end: size as u64 / 2 - 1, gid: String::new(), done: 0, total: size as u64 / 2, speed: 0, status: "waiting".into() },
+            Segment { idx: 1, start: size as u64 / 2, end: size as u64 - 1, gid: String::new(), done: 0, total: size as u64 / 2, speed: 0, status: "waiting".into() },
+        ];
+        let task = Task {
+            id: "t-resume".into(),
+            name: "out.bin".into(),
+            url: format!("http://127.0.0.1:{}/file.bin", port),
+            kind: "doc".into(),
+            fmt: "bin".into(),
+            status: "waiting".into(),
+            total: size as u64,
+            done: 0,
+            speed: 0,
+            dir: dir.to_string_lossy().to_string(),
+            error: None,
+            res: None,
+            thumb: None,
+            segments: segs,
+            source: "fast".into(),
+            gid: None,
+            sel: None,
+            added_at: now(),
+        };
+        let engine = test_engine(&dir, task);
+
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let ctl = ctl_of(&engine, "t-resume");
+        rt.block_on(async {
+            ctl.paused.store(false, Ordering::SeqCst);
+            ctl.running.store(true, Ordering::SeqCst);
+            let h = tokio::spawn(run_task(engine.clone(), "t-resume".into(), ctl.clone()));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            ctl.paused.store(true, Ordering::SeqCst);
+            let _ = h.await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let done1 = engine.tasks.lock().unwrap()[0].done;
+            assert!(done1 > 0, "暂停时应有进度，实际 {done1}");
+            assert!(done1 < size as u64, "暂停时不应已完成");
+
+            // 继续：必须从 done 偏移续传，而不是从 0 重来
+            ctl.paused.store(false, Ordering::SeqCst);
+            ctl.running.store(true, Ordering::SeqCst);
+            let _ = tokio::spawn(run_task(engine.clone(), "t-resume".into(), ctl.clone())).await;
+        });
+
+        let out = fs::read(dir.join("out.bin")).unwrap();
+        assert_eq!(out.len(), size);
+        assert!(out == *data, "续传后文件内容必须与服务端一致");
+        let served = sent.load(Ordering::SeqCst);
+        assert!(
+            served <= size as u64 + 512 * 1024,
+            "续传应只补缺失部分，实际传输 {served} 字节 / 文件 {} 字节",
+            size
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
