@@ -2097,26 +2097,57 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-            // 高 DPI 小屏适配：窗口按逻辑像素创建，200% 缩放下 1200x780 会被屏幕裁掉，
-            // 这里按显示器可用区域收敛尺寸与最小尺寸，保证整套布局完整可见。
+            let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
+            fs::create_dir_all(&data_dir).ok();
+
+            // 窗口尺寸：默认 900×600（这套布局正好完整展示），并记住用户上次拖出来的大小。
             if let Some(win) = app.get_webview_window("main") {
+                let saved: Option<(f64, f64)> = fs::read_to_string(data_dir.join("window.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| {
+                        Some((
+                            v.get("w")?.as_f64()?,
+                            v.get("h")?.as_f64()?,
+                        ))
+                    });
+                let (dw, dh) = saved.unwrap_or((900.0, 600.0));
                 if let Ok(Some(mon)) = win.current_monitor() {
                     let sf = mon.scale_factor();
                     let mw = mon.size().width as f64 / sf;
                     let mh = mon.size().height as f64 / sf;
-                    let w = 1024.0_f64.min(mw * 0.96);
-                    let h = 680.0_f64.min(mh * 0.92);
+                    let w = dw.min(mw * 0.96).max(860.0);
+                    let h = dh.min(mh * 0.92).max(540.0);
                     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
                     let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
-                        900.0_f64.min(mw * 0.9),
-                        600.0_f64.min(mh * 0.85),
+                        860.0_f64.min(mw * 0.9),
+                        540.0_f64.min(mh * 0.85),
                     ))));
                     let _ = win.center();
                 }
+
+                // 尺寸记忆：定时比对，变化才写盘（不产生任何外部进程/窗口）
+                let wref = win.clone();
+                let path = data_dir.join("window.json");
+                tauri::async_runtime::spawn(async move {
+                    let mut last = String::new();
+                    loop {
+                        if let (Ok(sz), Ok(sf)) = (wref.inner_size(), wref.scale_factor()) {
+                            let w = (sz.width as f64 / sf).round() as u32;
+                            let h = (sz.height as f64 / sf).round() as u32;
+                            if w >= 400 && h >= 300 {
+                                let js = format!("{{\"w\":{w},\"h\":{h}}}");
+                                if js != last {
+                                    let _ = fs::write(&path, &js);
+                                    last = js;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
             }
             let aria = ensure_aria(&handle);
-            let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
-            fs::create_dir_all(&data_dir).ok();
 
             let mut settings: Settings = fs::read_to_string(data_dir.join("settings.json"))
                 .ok()

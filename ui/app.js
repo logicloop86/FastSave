@@ -137,7 +137,7 @@ function taskHTML(t) {
   const tags = [];
   if (done) tags.push('<span class="tag ok">100% 下载完毕</span>');
   if (err) tags.push('<span class="tag err">下载失败</span>');
-  if (paused) tags.push('<span class="tag">已暂停</span>');
+  if (paused) tags.push('<span class="tag warn">已暂停</span>');
   if (!done && !err && !paused) {
     if (t.segments && t.segments.length > 1) tags.push(`<span class="tag">${t.segments.length} 线程分片</span>`);
     else if (t.source === 'aria' && /^magnet:/.test(t.url)) tags.push('<span class="tag warn">BT 磁力</span>');
@@ -241,7 +241,7 @@ function renderTasks() {
     empty.querySelector('.empty-title').textContent = liveTasks().length ? (state.query ? '没有匹配的任务' : '这个视图里没有任务') : '还没有任务';
     empty.querySelector('.empty-sub').textContent = liveTasks().length
       ? '换个筛选条件，或清空筛选看全部任务'
-      : '在上面粘贴链接，回车或点「一键极速解析」开始';
+      : '粘贴链接后回车，或点「解析」开始；下载中可以随时暂停';
   } else {
     empty.classList.remove('show');
     list.innerHTML = items.slice(0, state.limit).map(taskHTML).join('');
@@ -342,7 +342,7 @@ async function analyze() {
     toast('解析失败：' + (e.message || e));
   } finally {
     btn.disabled = false;
-    btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>一键极速解析`;
+    btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析`;
   }
 }
 
@@ -388,12 +388,14 @@ function renderStats() {
 
   document.getElementById('statDown').textContent = speed(s.downloadSpeed || 0);
   document.getElementById('statThreads').textContent = activeSegs;
-  document.getElementById('statDisk').textContent = baseDir(s.dir) || '--';
+  const diskEl = document.getElementById('statDisk');
+  diskEl.textContent = s.dir || '--';
+  diskEl.title = s.dir || '';
   document.getElementById('statFree').textContent = s.freeSpace ? bytes(s.freeSpace) : '--';
 
   const pill = document.getElementById('enginePill');
   pill.classList.toggle('off', !s.engine);
-  pill.querySelector('b').textContent = s.engine ? '全协议加速引擎激活' : '引擎未连接';
+  pill.querySelector('b').textContent = s.engine ? '引擎已激活' : '引擎未连接';
 
   const th = (state.settings && state.settings.threads) || 8;
   const cc = (state.settings && state.settings.concurrency) || 3;

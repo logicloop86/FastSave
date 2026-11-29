@@ -55,7 +55,7 @@
       </div>
 
       <div class="side-block">
-        <div class="side-label">资源分类 <b>+</b></div>
+        <div class="side-label">资源分类</div>
         <div class="kind-list" id="kindList">
           <button class="kind-item" data-kind="video">
             <i class="kicon video"><svg viewBox="0 0 24 24"><rect x="3.6" y="6" width="16.8" height="12" rx="3"/><path d="m10.2 9.6 4.4 2.4-4.4 2.4z"/></svg></i>
@@ -91,15 +91,11 @@
 
       <div class="page-head">
         <div class="ph-left">
-          <h1>嗅探与极速下载控制台</h1>
-          <span class="engine-pill" id="enginePill"><i></i><b>全协议加速引擎激活</b></span>
+          <h1>嗅探与下载</h1>
+          <span class="engine-pill" id="enginePill"><i></i><b>引擎已激活</b></span>
         </div>
         <div class="ph-right">
-          <span class="chip">
-            <svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>
-            并发线程池: <b id="poolNow2">0</b>/<b id="poolMax2">16</b>
-          </span>
-          <button class="chip btn" id="btnClip2">
+          <button class="chip btn" id="btnClip2" title="查看剪贴板历史">
             <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v4.8l3 1.8"/></svg>剪贴板历史
           </button>
         </div>
@@ -107,21 +103,15 @@
 
       <!-- ============ 投放区 ============ -->
       <section class="dropcard" id="urlRow">
-        <div class="dz-head">
-          <span class="dz-badge"><svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>松手即投递</span>
-          <span class="dz-tip">可直接拖入任意链接、种子或视频文件，一键探测</span>
-          <span class="dz-right"><i class="live-dot"></i>支持多切片与磁链嗅探</span>
-        </div>
-
         <div class="url-line">
           <svg viewBox="0 0 24 24" class="url-ico"><circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.2 15.2 20 20"/></svg>
           <input id="urlInput" type="text" spellcheck="false" autocomplete="off"
-                 placeholder="粘贴视频 / 网页 / 文件链接，支持 B 站、YouTube、直链、磁力" />
-          <button class="paste" id="btnPaste">
+                 placeholder="粘贴视频 / 网页 / 直链 / 磁力，也可把文件拖进窗口" />
+          <button class="paste" id="btnPaste" title="从剪贴板粘贴链接">
             <svg viewBox="0 0 24 24" class="ico"><rect x="6.4" y="4.6" width="11.2" height="14.8" rx="2"/><path d="M9.4 4.6V3.4h5.2v1.2"/><path d="M9.4 10.4h5.2M9.4 14.2h5.2"/></svg>粘贴
           </button>
-          <button class="parse" id="btnParse">
-            <svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>一键极速解析
+          <button class="parse" id="btnParse" title="解析链接（回车同效）">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析
           </button>
         </div>
 
@@ -152,12 +142,11 @@
             </div>
           </div>
           <div class="qc-right">
-            <span class="seg-on"><i></i>分片线程 <b id="segCount">8</b></span>
-            <button class="btn-run" id="btnResumeAll">
-              <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部开始
+            <button class="btn-run" id="btnResumeAll" title="继续所有暂停中的任务">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg><span class="lbl">全部开始</span>
             </button>
-            <button class="ghost" id="btnPauseAll">
-              <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg>全部暂停
+            <button class="ghost" id="btnPauseAll" title="暂停所有进行中的任务">
+              <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg><span class="lbl">全部暂停</span>
             </button>
             <button class="icon-btn" id="btnClearDone" title="清空已完成">
               <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>
@@ -177,7 +166,7 @@
               <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.2"/><path d="M12 7.8v8.4"/><path d="m9.2 12.6 2.8 2.8 2.8-2.8"/></svg>
             </div>
             <p class="empty-title">还没有任务</p>
-            <p class="empty-sub">在上面粘贴链接，回车或点「一键极速解析」开始</p>
+            <p class="empty-sub">粘贴链接后回车，或点「解析」开始；下载中可以随时暂停</p>
           </div>
         </div>
       </section>
@@ -187,13 +176,15 @@
         <div class="st-group">
           <span class="st-item live"><i class="live-dot"></i>引擎运行中</span>
           <span class="st-sep"></span>
-          <span class="st-item">全局总下行: <b id="statDown">0 B/s</b></span>
+          <span class="st-item">下行 <b id="statDown">0 B/s</b></span>
           <span class="st-sep"></span>
-          <span class="st-item">分片并发: <b id="statThreads">0</b> 线程</span>
+          <span class="st-item" title="活跃分片 / 每任务分片数">分片 <b id="statThreads">0</b>/<b id="segCount">8</b></span>
         </div>
-        <div class="st-group">
-          <span class="st-item">目标磁盘: <b id="statDisk">--</b>（<b id="statFree">--</b> 可用）</span>
-          <button class="ghost sm" id="btnChangeDir">更改路径</button>
+        <div class="st-group st-path">
+          <button class="st-item st-dir" id="btnChangeDir" title="点击修改下载目录">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M4.8 6.4h6l1.8 2h6.6v9.2H4.8z"/></svg>
+            <b id="statDisk">--</b><span class="st-free">（<b id="statFree">--</b> 可用）</span>
+          </button>
         </div>
       </footer>
     </section>
