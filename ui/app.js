@@ -11,6 +11,7 @@ const state = {
   analysis: null,
   sel: 0,
   limit: 40,
+  page: 'queue',          // queue | sniff | trash
   view: 'all',            // all | downloading | done
   kinds: new Set(),       // video | audio | doc
   query: '',
@@ -225,15 +226,10 @@ function renderCounts() {
   document.querySelectorAll('#qTabs .qtab').forEach(el => {
     el.classList.toggle('active', el.dataset.qview === (state.view === 'all' ? 'all' : state.view));
   });
-  document.querySelectorAll('#sideNav .side-item').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('#kindList .kind-item').forEach(el => {
     el.classList.toggle('on', state.kinds.has(el.dataset.kind));
   });
-  const open = ['sniffModal', 'trashModal', 'setModal'].find(id => !document.getElementById(id).classList.contains('hidden'));
-  const side = open
-    ? document.querySelector(`#sideNav .side-item[data-open="${open}"]`)
-    : document.querySelector(`#sideNav .side-item[data-view="${state.view === 'done' ? 'done' : 'all'}"]`);
-  if (side) side.classList.add('active');
+  syncTabs();
   document.getElementById('qCount').textContent = `${down} 个运行中`;
 }
 function renderTasks() {
@@ -445,15 +441,12 @@ function emptyBlock(kind) {
 function renderTrash() {
   const removed = state.tasks.filter(t => t.status === 'removed');
   const list = document.getElementById('trashList');
-  const foot = document.getElementById('trashFoot');
-  const hint = document.getElementById('trashHint');
+  const cnt = document.getElementById('trashCount');
+  if (cnt) cnt.textContent = `${removed.length} 条`;
   if (!removed.length) {
     list.innerHTML = emptyBlock('trash');
-    if (foot) foot.classList.add('hidden');
     return;
   }
-  if (foot) foot.classList.remove('hidden');
-  if (hint) hint.textContent = `共 ${removed.length} 条 · 彻底删除后不可找回`;
   list.innerHTML = removed.map(t => `
     <div class="simple-row">
       <div class="info"><div class="t">${esc(t.name)}</div><div class="u">已移除 · ${bytes(t.total || t.done)}</div></div>
@@ -464,15 +457,14 @@ function renderTrash() {
 
 function renderSniff() {
   const list = document.getElementById('sniffList');
-  const foot = document.getElementById('sniffFoot');
-  const hint = document.getElementById('sniffHint');
+  const cnt = document.getElementById('sniffCount');
+  const clr = document.getElementById('btnClearSniff');
+  if (cnt) cnt.textContent = `${state.sniff.length} 条`;
+  if (clr) clr.classList.toggle('hidden', !state.sniff.length);
   if (!state.sniff.length) {
     list.innerHTML = emptyBlock('sniff');
-    if (foot) foot.classList.add('hidden');
     return;
   }
-  if (foot) foot.classList.remove('hidden');
-  if (hint) hint.textContent = `共 ${state.sniff.length} 条 · 点「加入下载」即可入队`;
   list.innerHTML = state.sniff.map(s => `
     <div class="simple-row">
       <div class="info"><div class="t">${esc(s.title || s.url)}</div><div class="u">${esc(s.url)}</div></div>
@@ -527,23 +519,29 @@ async function saveSettings(patch) {
   } catch (e) { toast('保存失败：' + (e.message || e)); }
 }
 
-/* ---------------- 弹窗 ---------------- */
+/* ---------------- 页面与弹窗 ---------------- */
 function syncTabs() {
-  const open = ['sniffModal', 'trashModal', 'setModal'].find(id => !document.getElementById(id).classList.contains('hidden'));
-  const map = { sniffModal: 'sniffModal', trashModal: 'trashModal', setModal: 'setModal' };
-  document.querySelectorAll('#sideNav .side-item').forEach(el => el.classList.remove('active'));
-  if (open) {
-    const el = document.querySelector(`#sideNav .side-item[data-open="${open}"]`);
-    if (el) el.classList.add('active');
-  } else {
-    const el = document.querySelector(`#sideNav .side-item[data-view="${state.view === 'done' ? 'done' : 'all'}"]`);
-    if (el) el.classList.add('active');
-  }
+  document.querySelectorAll('#sideNav .side-item').forEach(el => {
+    let active = false;
+    if (el.dataset.page === 'sniff') active = state.page === 'sniff';
+    else if (el.dataset.page === 'trash') active = state.page === 'trash';
+    else if (state.page === 'queue') {
+      active = el.dataset.view === 'done' ? state.view === 'done' : state.view !== 'done';
+    }
+    el.classList.toggle('active', active);
+  });
+}
+function setPage(page) {
+  state.page = page;
+  document.getElementById('viewQueue').classList.toggle('hidden', page !== 'queue');
+  document.getElementById('viewSniff').classList.toggle('hidden', page !== 'sniff');
+  document.getElementById('viewTrash').classList.toggle('hidden', page !== 'trash');
+  if (page === 'sniff') renderSniff();
+  if (page === 'trash') renderTrash();
+  syncTabs();
 }
 function openModal(id) {
   document.getElementById(id).classList.remove('hidden');
-  if (id === 'sniffModal') renderSniff();
-  if (id === 'trashModal') renderTrash();
   if (id === 'setModal') fillSettings();
   syncTabs();
 }
@@ -571,8 +569,8 @@ async function refresh() {
     state.stats = stats || null;
     state.sniff = sniff || [];
     renderTasks(); renderCounts(); renderStats();
-    if (!document.getElementById('trashModal').classList.contains('hidden')) renderTrash();
-    if (!document.getElementById('sniffModal').classList.contains('hidden')) renderSniff();
+    if (state.page === 'trash') renderTrash();
+    if (state.page === 'sniff') renderSniff();
   } catch (e) { console.warn('refresh failed', e); }
 }
 
@@ -611,7 +609,11 @@ function bindEvents() {
     }
   });
   document.addEventListener('keydown', e => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); search.focus(); search.select(); }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (state.page !== 'queue') setPage('queue');
+      search.focus(); search.select();
+    }
   });
   // Windows 上没有 ⌘，快捷键提示按平台显示
   const kbdHint = document.querySelector('.kbd');
@@ -621,8 +623,9 @@ function bindEvents() {
   document.getElementById('sideNav').addEventListener('click', e => {
     const b = e.target.closest('.side-item');
     if (!b) return;
-    if (b.dataset.open) { openModal(b.dataset.open); return; }
+    if (b.dataset.page) { setPage(b.dataset.page); return; }
     state.view = b.dataset.view;
+    setPage('queue');
     renderTasks(); renderCounts();
   });
   document.getElementById('kindList').addEventListener('click', e => {
@@ -757,7 +760,7 @@ function bindEvents() {
       return;
     }
     const b = e.target.closest('[data-act="sniff-add"]'); if (!b) return;
-    try { await inv('add_sniff_task', { id: b.dataset.id }); closeAllModals(); refresh(); }
+    try { await inv('add_sniff_task', { id: b.dataset.id }); setPage('queue'); refresh(); }
     catch (er) { toast(String(er.message || er)); }
   });
   document.getElementById('btnClearSniff').addEventListener('click', () => inv('clear_sniff').then(() => { renderSniff(); refresh(); }).catch(() => { }));

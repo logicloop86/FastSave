@@ -210,11 +210,22 @@ body.win .topbar { padding-left: 16px; }
 .workspace {
   min-width: 0; min-height: 0;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) var(--status-h);
+  grid-template-rows: minmax(0, 1fr) var(--status-h);
   gap: var(--gap);
   padding: 10px 16px 0;
   overflow: hidden;
 }
+/* 每个页面：页头 + 内容区 */
+.view { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: var(--gap); }
+.view.page { grid-template-rows: auto minmax(0, 1fr); }
+.panel {
+  min-height: 0; display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); overflow: hidden;
+}
+.panel .simple-list { flex: 1; max-height: none; min-height: 0; padding: 10px 12px 12px; }
+.panel .mini-empty { padding: 56px 16px; }
+.panel .mini-empty p { max-width: 300px; }
 
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; }
 .ph-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
@@ -576,7 +587,6 @@ body.win .topbar { padding-left: 16px; }
   display: flex; flex-direction: column; gap: 12px;
   max-height: calc(100vh - 32px);
 }
-.modal-card.wide { width: 520px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; }
 .modal-head h3 { font-size: 15px; font-weight: 700; }
 .modal-x { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; }
@@ -613,7 +623,6 @@ body.win .topbar { padding-left: 16px; }
 .simple-row .t { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .simple-row .u { margin-top: 1px; font-size: 10.5px; color: #8a97a9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .simple-row .icon-btn { width: 28px; height: 28px; }
-.simple-empty { padding: 18px 0; text-align: center; font-size: 11.5px; color: #8a97a9; }
 .mini-empty { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 20px 10px 16px; text-align: center; }
 .me-ico {
   width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
@@ -747,6 +756,7 @@ body.win .topbar { padding-left: 16px; }
   .task { padding: 8px 10px; }
   .thumb { width: 42px; height: 42px; flex-basis: 42px; }
 }
+
 
 
 
