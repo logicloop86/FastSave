@@ -4,6 +4,20 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Windows 上启动任何控制台类外部程序（cmd / powershell / aria2c / ffmpeg / taskkill / reg）
+/// 必须带 CREATE_NO_WINDOW，否则每调用一次就闪一个黑色控制台窗口。
+#[cfg(target_os = "windows")]
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000)
+}
+
+/// 非 Windows 平台不需要额外处理，保留同名函数让上层的链式调用无需 cfg 分支。
+#[cfg(not(target_os = "windows"))]
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 /* ============================ 打开文件 / 目录 ============================ */
 
 pub fn open_path(p: &str) {
@@ -13,7 +27,7 @@ pub fn open_path(p: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", p]).status();
+        let _ = hide_console(Command::new("cmd").args(["/C", "start", "", p])).status();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -69,8 +83,7 @@ pub fn pick_dir(default_dir: &str) -> Result<String, String> {
              if (Test-Path -LiteralPath '{safe}') {{ $f.SelectedPath = '{safe}' }}; \
              if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($f.SelectedPath) }}"
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &script])
+        let out = hide_console(Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &script]))
             .output()
             .map_err(|e| e.to_string())?;
         let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -105,8 +118,7 @@ pub fn clipboard_text() -> Result<String, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        let out = hide_console(Command::new("powershell").args(["-NoProfile", "-Command", "Get-Clipboard -Raw"]))
             .output()
             .map_err(|e| e.to_string())?;
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
@@ -136,11 +148,10 @@ pub fn write_clipboard(text: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut child = Command::new("powershell")
-            .args(["-NoProfile", "-Command", "$input | Set-Clipboard"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", "$input | Set-Clipboard"]).stdin(Stdio::piped());
+        hide_console(&mut c);
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         }
@@ -210,21 +221,26 @@ fn disk_usage_mac(p: &Path) -> (u64, u64) {
 
 #[cfg(target_os = "windows")]
 fn disk_usage_win(p: &Path) -> (u64, u64) {
-    let root = drive_root(p);
-    let script = format!(
-        "$d = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{root}'\"; \
-         if ($d) {{ Write-Output (\"{{0}}|{{1}}\" -f $d.Size, $d.FreeSpace) }}"
-    );
-    if let Ok(out) = Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut it = text.trim().split('|');
-        if let (Some(t), Some(f)) = (it.next(), it.next()) {
-            if let (Ok(t), Ok(f)) = (t.trim().parse::<u64>(), f.trim().parse::<u64>()) {
-                return (t, f);
-            }
-        }
+    // 每秒刷新都会调用一次：绝不能再起 powershell（那是每秒一个黑框的真正来源），
+    // 直接走 Win32 GetDiskFreeSpaceExW，零进程、零窗口。
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
     }
-    (0, 0)
+    let root = format!("{}\\", drive_root(p));
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 && total > 0 {
+        (total, free)
+    } else {
+        (0, 0)
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -258,7 +274,7 @@ fn drive_root(p: &Path) -> String {
 pub fn kill_pid(pid: u32) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+        let _ = hide_console(Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"])).status();
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -274,7 +290,7 @@ pub fn kill_aria_orphans(exe: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill").args(["/F", "/IM", "aria2c.exe"]).status();
+        let _ = hide_console(Command::new("taskkill").args(["/F", "/IM", "aria2c.exe"])).status();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

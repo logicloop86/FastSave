@@ -799,6 +799,7 @@ fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
     if let Some(px) = system_proxy() {
         cmd.arg(format!("--all-proxy={px}"));
     }
+    platform::hide_console(&mut cmd);
     let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let _ = fs::write(engine.data_dir.join("aria2.pid"), child.id().to_string());
     *engine.aria.lock().unwrap() = Some(child);
@@ -862,6 +863,7 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
     }
     cmd.arg(&url);
 
+    platform::hide_console(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -992,11 +994,11 @@ fn ffprobe_exe() -> Option<PathBuf> {
 
 fn probe_height(file: &Path) -> Option<u32> {
     let ff = ffprobe_exe()?;
-    let out = Command::new(ff)
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"])
-        .arg(file)
-        .output()
-        .ok()?;
+    let mut c = Command::new(ff);
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"])
+        .arg(file);
+    platform::hide_console(&mut c);
+    let out = c.output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse::<u32>().ok()
 }
 
@@ -1023,13 +1025,14 @@ fn spawn_thumb(engine: Arc<Engine>, id: String) {
         if let Some(h) = probe_height(&file) {
             update_task(&engine, &id, |t| t.res = Some(format!("{}P", h)));
         }
-        let out = Command::new(ff)
-            .args(["-y", "-loglevel", "error", "-ss", "3", "-i"])
+        let mut c = Command::new(ff);
+        c.args(["-y", "-loglevel", "error", "-ss", "3", "-i"])
             .arg(&file)
             .args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output();
+            .stderr(Stdio::null());
+        platform::hide_console(&mut c);
+        let out = c.output();
         if let Ok(o) = out {
             if !o.stdout.is_empty() {
                 let b = base64::engine::general_purpose::STANDARD.encode(&o.stdout);
@@ -1641,6 +1644,11 @@ async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
     cmd.args(["-J", "--no-warnings", "--no-playlist", "--skip-download", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut().creation_flags(0x0800_0000);
+    }
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.ok()?.ok()?;
     let v: Value = serde_json::from_slice(&out.stdout).ok()?;
     let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -1937,11 +1945,11 @@ fn system_proxy() -> Option<String> {
     #[cfg(windows)]
     {
         let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-        let on = Command::new("reg").args(["query", key, "/v", "ProxyEnable"]).output().ok()?;
+        let on = platform::hide_console(Command::new("reg").args(["query", key, "/v", "ProxyEnable"])).output().ok()?;
         if !String::from_utf8_lossy(&on.stdout).contains("0x1") {
             return None;
         }
-        let out = Command::new("reg").args(["query", key, "/v", "ProxyServer"]).output().ok()?;
+        let out = platform::hide_console(Command::new("reg").args(["query", key, "/v", "ProxyServer"])).output().ok()?;
         let s = String::from_utf8_lossy(&out.stdout);
         let line = s.lines().find(|l| l.contains("ProxyServer"))?;
         let val = line.split_whitespace().last()?.trim().to_string();
