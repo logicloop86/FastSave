@@ -1697,6 +1697,17 @@ fn open_download_dir(state: State<'_, Arc<Engine>>) -> Result<(), String> {
     Ok(())
 }
 
+/// 用系统浏览器打开外部链接（只放行 http/https，避免被当成任意命令执行）
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return Err("只支持 http/https 链接".into());
+    }
+    open_path(u);
+    Ok(())
+}
+
 #[tauri::command]
 async fn stats(state: State<'_, Arc<Engine>>) -> Result<Stats, String> {
     let mut download = 0u64;
@@ -2770,6 +2781,7 @@ pub fn run() {
             open_task_file,
             write_clipboard,
             open_download_dir,
+            open_url,
             stats,
             list_sniff,
             add_sniff_task,
@@ -3023,6 +3035,7 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
 
 
 

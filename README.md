@@ -1,8 +1,15 @@
 # FastSave
 
-一个用 **Rust + Tauri 2** 写的跨平台桌面下载器：自带多线程分片引擎，整合 aria2c（磁力 / BT / 无 Range 直链）、yt-dlp（视频站点）与 Chrome 嗅探扩展。界面是一张单页工作台——顶栏是品牌、搜索与实时状态，左侧栏管核心功能、资源分类与存储，右侧是「嗅探与极速下载控制台」：虚线投放区、质量聚合卡、活动下载队列。
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
+[![Rust](https://img.shields.io/badge/Rust-1.75%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-与-macos-兼容性)
+[![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
+
+一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台桌面下载器：自带多线程分片引擎，整合 [aria2c](https://aria2.github.io)（磁力 / BT / 无 Range 直链）、[yt-dlp](https://github.com/yt-dlp/yt-dlp)（视频站点）与 Chrome 嗅探扩展。界面是一张单页工作台——顶栏是品牌、搜索与实时状态，左侧栏管核心功能、资源分类与存储，右侧是「嗅探与极速下载控制台」：虚线投放区、质量聚合卡、活动下载队列。
 
 ![FastSave 主界面](docs/main.png)
+
+源码与问题反馈：[github.com/logicloop86/FastSave](https://github.com/logicloop86/FastSave) · [Issues](https://github.com/logicloop86/FastSave/issues)
 
 > 截图为本机 macOS 实际运行效果（1200×780）：276 MB 直链正在 8 线程分片下载（4.04 MB/s，分片条绿色为已完成、蓝色为传输中）；左栏是核心功能、资源分类与磁盘卡片，底部是引擎状态、全局速率与分片并发。
 
@@ -23,6 +30,8 @@
 - [数据目录、端口与快捷键](#数据目录端口与快捷键)
 - [已知限制](#已知限制)
 - [开发路线](#开发路线)
+- [致谢](#致谢)
+- [作者](#作者)
 - [许可](#许可)
 
 ---
@@ -357,6 +366,38 @@ set_settings  list_sniff  add_sniff_task  clear_sniff  copy_extension_path  togg
 
 ---
 
+## 致谢
+
+FastSave 站在这批开源项目的肩膀上，感谢作者与维护者：
+
+| 项目 | 在本项目里的用途 | 许可证 | 链接 |
+| --- | --- | --- | --- |
+| **Tauri 2** | 桌面壳、窗口管理、系统托盘、打包 | MIT / Apache-2.0 | [tauri.app](https://tauri.app) |
+| **Rust** | 下载引擎、探测、IPC 全部用 Rust 写 | MIT / Apache-2.0 | [rust-lang.org](https://www.rust-lang.org) |
+| **reqwest** | HEAD 探测与多线程 Range 分片请求 | MIT / Apache-2.0 | [seanmonstar/reqwest](https://github.com/seanmonstar/reqwest) |
+| **tokio** | 异步运行时（任务调度、限速、子进程） | MIT | [tokio.rs](https://tokio.rs) |
+| **serde / serde_json** | `settings.json`、`tasks.json`、aria2 JSON-RPC 报文 | MIT / Apache-2.0 | [serde.rs](https://serde.rs) |
+| **tiny_http** | 本地嗅探服务（`127.0.0.1:17890`） | MIT / Apache-2.0 | [tiny-http](https://github.com/tiny-http/tiny-http) |
+| **aria2c** | 磁力 / BT / 无 Range 直链通道（随包分发） | GPL-2.0 | [aria2.github.io](https://aria2.github.io) |
+| **yt-dlp** | 视频站点解析与下载 | Unlicense | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| **FFmpeg / ffprobe** | 抽帧缩略图、时长与编码探测 | LGPL-2.1+（官方构建可能含 GPL 组件） | [ffmpeg.org](https://ffmpeg.org) |
+
+本仓库自身的代码是 MIT；上表里的外部程序是**独立进程 + 随包分发**，各自仍按其许可证授权。若你要二次分发带 `bin/` 的安装包，请一并保留 aria2c / yt-dlp / FFmpeg 的许可证文本与源码获取方式（后续会补一份 `THIRD_PARTY_NOTICES`）。
+
+---
+
+## 作者
+
+- GitHub：[@logicloop86](https://github.com/logicloop86)
+- 本项目：[logicloop86/FastSave](https://github.com/logicloop86/FastSave)
+- 其他开源项目：[github.com/logicloop86?tab=repositories](https://github.com/logicloop86?tab=repositories)
+
+发现 bug 或有功能建议，直接开 [Issue](https://github.com/logicloop86/FastSave/issues)；涉及嗅探扩展抓不到资源时，请附上目标页面 URL 与扩展的 Console 输出。
+
+---
+
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。第三方组件的许可见上方[致谢](#致谢)。
+
+

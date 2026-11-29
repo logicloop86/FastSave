@@ -844,6 +844,9 @@ function bindEvents() {
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
   document.getElementById('btnQuit').addEventListener('click', () => inv('quit_app').catch(() => { }));
+  const REPO = 'https://github.com/logicloop86/FastSave';
+  document.getElementById('btnRepo').addEventListener('click', () => inv('open_url', { url: REPO }).catch(() => { }));
+  document.getElementById('btnIssue').addEventListener('click', () => inv('open_url', { url: REPO + '/issues/new' }).catch(() => { }));
 
   // 后台 / 开机启动开关：点一下即存，失败回滚
   const SWITCH_KEY = {
@@ -1059,5 +1062,6 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
 
 
