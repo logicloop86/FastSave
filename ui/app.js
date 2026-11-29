@@ -120,59 +120,130 @@ function tileOf(t) {
 }
 
 /* ---------------- 任务列表 ---------------- */
-function segBar(t) {
+/* ---------------- 任务卡：大框架（图标块 / 标题贴片 / 三行数据 / 落盘进度柜） -------------- */
+
+function segsOf(t) {
+  return (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
+}
+
+/* 单个分片格的状态：已落盘 / 下载中 / 已挂起 / 待写入 / 出错 */
+function cellState(sg, t) {
+  if (t.status === 'done') return 'ok';
+  const full = sg.total && (sg.done || 0) >= sg.total;
+  if (sg.status === 'done' || full) return 'ok';
+  if (sg.status === 'error' || t.status === 'error') return 'err';
+  if (t.status === 'paused') return sg.status === 'done' || full ? 'ok' : 'hold';
+  if (sg.status === 'active' && t.status === 'active') return 'run';
+  return 'wait';
+}
+
+function protoLine(t) {
+  const n = Math.max(1, (t.segments || []).length);
+  const host = hostOf(t.url);
+  const head = host ? `源: ${host} · ` : '';
+  if (t.source === 'ytdlp') return head + '分配协议: yt-dlp 解析 · 音画合并后落盘';
+  if (t.source === 'aria') return head + (/^magnet:/.test(t.url) ? '分配协议: aria2 · BT 分块' : `分配协议: aria2 · ${n} 连接并发`);
+  return head + (n > 1 ? `分配协议: HTTP Range 直连 · ${n} 线程并发` : '分配协议: HTTP 直连 · 单线程写入');
+}
+
+function pillsHTML(t) {
+  const p = [];
+  if (t.status === 'active') p.push('<span class="pill run">下载中</span>');
+  if (t.status === 'paused') p.push('<span class="pill hold">已暂停</span>');
+  if (t.status === 'done') p.push('<span class="pill ok">已完成</span>');
+  if (t.status === 'error') p.push('<span class="pill err">失败</span>');
+  if (t.status === 'waiting' || t.status === 'merging') p.push('<span class="pill mute">排队中</span>');
+  const kind = { video: '视频', audio: '音频', doc: '文档', iso: '镜像盘', torrent: 'BT 磁力' }[t.kind] || '资源';
+  const ext = String(t.fmt || '').toUpperCase();
+  p.push(`<span class="pill mute">${ext && ext !== 'URL' ? ext + ' · ' : ''}${kind}</span>`);
+  return p.join('');
+}
+
+function metaHTML(t) {
+  const paused = t.status === 'paused';
+  const total = t.total || 0;
+  const d = t.done || 0;
   const p = pct(t);
-  const segs = (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
-  if (segs.length > 1) {
-    const cells = segs.map(sg => {
-      const ok = sg.status === 'done' || (sg.total && sg.done >= sg.total);
-      const run = sg.status === 'active';
-      const err = sg.status === 'error';
-      const cls = ok ? 'ok' : err ? 'err' : run ? 'run' : 'wait';
-      const inner = ok ? 100 : sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0;
-      const tip = `分片 ${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}`;
-      return { cls, inner, tip };
-    });
-    const nums = cells.length <= 6
-      ? `<div class="seg-nums">${cells.map(c => `<b class="${c.cls}">${c.cls === 'err' ? '!' : c.cls === 'wait' && c.inner === 0 ? '–' : c.inner.toFixed(0) + '%'}</b>`).join('')}</div>`
-      : '';
-    return {
-      label: cells.some(c => c.cls === 'run') ? '并行下载:' : '分片进度:',
-      bar: `<div class="seg-wrap">${nums}<div class="p-bar">${cells.map(c => `<span class="seg ${c.cls}" title="${c.tip}"><i style="width:${c.inner.toFixed(1)}%"></i></span>`).join('')}</div></div>`,
-      pct: p,
-      cells,
-    };
+  const kv = [];
+  const done = t.status === 'done';
+  kv.push(done
+    ? `<span class="kv">已落盘 <b>${bytes(total || d)}</b> <em>100%</em></span>`
+    : `<span class="kv">已载 <b>${bytes(d)}</b> <em>/ ${bytes(total)}</em> <em>${p.toFixed(1)}%</em></span>`);
+  if (t.status === 'active') {
+    kv.push(`<span class="kv">速率 <b class="spd">${speed(t.speed)}</b></span>`);
+    const rem = Math.max(0, total - d);
+    kv.push(`<span class="kv">剩 <b>${t.speed > 0 ? eta(rem, t.speed) : '…'}</b></span>`);
+  } else if (paused) {
+    kv.push(`<span class="kv">续传 <b>${bytes(Math.max(0, total - d))}</b></span>`);
+  } else if (done) {
+    kv.push(`<span class="kv">校验通过</span>`);
   }
-  return {
-    label: t.status === 'done' ? '单线程完成:' : '单线程:',
-    bar: `<div class="single-bar ${t.status === 'done' ? 'done' : t.status === 'error' ? 'err' : ''}"><i style="width:${p}%"></i></div>`,
-    pct: p,
-    single: true,
-  };
+  const host = hostOf(t.url);
+  if (t.status === 'error' && t.error) kv.push(`<span class="kv err">${esc(t.error)}</span>`);
+  return kv.join('<span class="kv-sep">·</span>');
 }
 
-function progHTML(t) {
-  const bar = segBar(t);
-  return `<span class="p-label">${ICON.grid} ${bar.label}</span>${bar.bar}<span class="p-pct">${bar.pct.toFixed(0)}%</span>`;
-}
-
-function taskMetaHTML(t) {
-  const active = t.status === 'active';
+function cabHTML(t) {
+  const segs = segsOf(t);
+  const multi = segs.length > 1;
+  const n = multi ? segs.length : 1;
+  const total = t.total || 0;
+  const p = pct(t);
   const done = t.status === 'done';
   const err = t.status === 'error';
-  const remain = Math.max(0, (t.total || 0) - (t.done || 0));
-  const host = hostOf(t.url);
-  const meta = [];
-  if (active) meta.push(`<span>${speed(t.speed)}</span>`);
-  if (done) meta.push(`<span>${bytes(t.total || t.done)}</span>`);
-  else meta.push(`<span>已载 <b>${bytes(t.done)}</b> / ${bytes(t.total)}</span>`);
-  if (active) meta.push(`<span>剩余 00:${esc(eta(remain, t.speed))}</span>`);
-  if (host) meta.push(`<span>源: ${esc(host)}</span>`);
-  if (err && t.error) meta.push(`<span style="color:#d92d20">${esc(t.error)}</span>`);
-  return meta.join('');
+  const paused = t.status === 'paused';
+  const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
+
+  let cells;
+  if (multi) {
+    cells = segs.map(sg => {
+      const st = cellState(sg, t);
+      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
+      return `<span class="cell ${st}${inner < 55 ? ' dim' : ''}" style="--k:${sg.idx}" title="T${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}"><i style="width:${inner.toFixed(1)}%"></i><b>T${sg.idx + 1}</b></span>`;
+    }).join('');
+  } else {
+    const st = done ? 'ok' : err ? 'err' : paused ? 'hold' : 'run';
+    cells = `<span class="cell ${st} solo" title="单线程写入"><i style="width:${p.toFixed(1)}%"></i><b>T1</b></span>`;
+  }
+
+  const okN = segs.filter(s => cellState(s, t) === 'ok').length;
+  const runN = segs.filter(s => cellState(s, t) === 'run').length;
+  const errN = segs.filter(s => cellState(s, t) === 'err').length;
+  const legend = multi
+    ? `<span class="lg"><i class="dot ok"></i>已落盘</span><span class="lg"><i class="dot run"></i>下载中</span><span class="lg"><i class="dot hold"></i>已挂起</span><span class="lg"><i class="dot wait"></i>待写入</span>`
+    : '';
+
+  const footMid = done
+    ? `物理文件完整度 100% · 无重写`
+    : paused
+      ? `已固化 ${okN} / ${n} 片 · 断点已保存`
+      : `已落盘 ${okN} / ${n} 片 · 活跃 ${runN}${errN ? ` · 重试 ${errN}` : ''}`;
+
+  return `
+    <div class="cab">
+      <div class="cab-head">
+        <span class="cab-t">${ICON.grid}全量落盘进度</span>
+        <span class="cab-num">${bytes(t.done || 0)} <em>/ ${bytes(total)}</em></span>
+        <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${p.toFixed(2)}%</span>
+      </div>
+      <div class="cab-bar"><i style="width:${p.toFixed(2)}%"></i></div>
+      <div class="cab-seg">
+        <div class="cab-seg-head">
+          <span class="cab-seg-t">${n} 线程分段切片分布</span>
+          <em class="cab-block">${multi ? (block ? '每块 ≈ ' + block : '') : '单线程直写'}</em>
+          <span class="cab-legend">${legend}</span>
+        </div>
+        <div class="cab-cells" style="--n:${n}">${cells}</div>
+        <div class="cab-foot">
+          <span>0.00 MB <em>(起点)</em></span>
+          <span class="cab-cal">${footMid}</span>
+          <span>${bytes(total)} <em>(EOF)</em></span>
+        </div>
+      </div>
+    </div>`;
 }
 
-/** 决定整行必须重造的结构字段；进度、速度这些高频字段不算，留给原地更新 */
+/** 决定整张卡必须重造的结构字段；进度、速度这类高频字段不算，留给原地更新 */
 function taskBaseSig(t) {
   return [
     t.status, t.source, t.kind, t.name, t.url, t.thumb, t.res,
@@ -183,47 +254,35 @@ function taskBaseSig(t) {
 function taskHTML(t) {
   const done = t.status === 'done';
   const paused = t.status === 'paused';
-  const err = t.status === 'error';
-  const waiting = t.status === 'waiting' || t.status === 'merging';
-  const tags = [];
-  if (done) tags.push('<span class="tag ok">100% 下载完毕</span>');
-  if (err) tags.push('<span class="tag err">下载失败</span>');
-  if (paused) tags.push('<span class="tag warn">已暂停</span>');
-  if (!done && !err && !paused) {
-    if (t.segments && t.segments.length > 1) tags.push(`<span class="tag">${t.segments.length} 线程分片</span>`);
-    else if (t.source === 'aria' && /^magnet:/.test(t.url)) tags.push('<span class="tag warn">BT 磁力</span>');
-    else if (t.source === 'ytdlp') tags.push('<span class="tag">视频解析</span>');
-    else if (t.source === 'aria') tags.push('<span class="tag warn">直链轮番重试</span>');
-  }
-
-  const meta = taskMetaHTML(t);
-
   const thumb = t.thumb
-    ? `<div class="thumb"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`
-    : `<div class="thumb">${ICON[tileOf(t)]}${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`;
+    ? `<div class="tile"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}</div>`
+    : `<div class="tile"><span class="tile-ico">${ICON[tileOf(t)]}</span>${t.res ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}</div>`;
 
-  const play = done ? `<button class="play-btn" data-act="play" data-id="${t.id}" title="用系统播放器打开">${ICON.play} 即时播放</button>` : '';
-  const toggle = done ? '' : `<button class="icon-btn" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" title="${paused ? '继续下载' : '暂停下载'}" data-tip="${paused ? '继续' : '暂停'}">${paused ? ICON.play : ICON.pause}</button>`;
+  const primary = done
+    ? `<button class="tk-btn primary" data-act="play" data-id="${t.id}" data-tip="用系统播放器打开">${ICON.play}立即播放</button>`
+    : `<button class="tk-btn primary ${paused ? '' : 'busy'}" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" data-tip="${paused ? '从断点继续' : '冻结分片、保留断点'}">${paused ? ICON.play : ICON.pause}${paused ? '继续下载' : '暂停'}</button>`;
 
   return `
-  <div class="task" data-id="${t.id}">
-    ${thumb}
-    <div class="t-main">
-      <div class="t-top">
-        <span class="t-name" title="${esc(t.name)}">${esc(t.name || '未命名任务')}</span>
-        ${tags.join('')}
+  <article class="task" data-id="${t.id}">
+    <div class="tk-top">
+      ${thumb}
+      <div class="tk-head">
+        <div class="tk-title">
+          <span class="tk-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</span>
+          ${pillsHTML(t)}
+        </div>
+        <div class="tk-meta">${metaHTML(t)}</div>
+        <div class="tk-sub">${protoLine(t)}</div>
       </div>
-      <div class="t-meta">${meta}</div>
-      <div class="t-prog">${progHTML(t)}</div>
+      <div class="tk-acts">
+        ${primary}
+        <button class="icon-btn lg" data-act="folder" data-id="${t.id}" title="打开所在目录" data-tip="打开目录">${ICON.folder}</button>
+        <button class="icon-btn lg" data-act="copy" data-id="${t.id}" title="复制下载链接" data-tip="复制链接">${ICON.link}</button>
+        <button class="icon-btn lg danger" data-act="remove" data-id="${t.id}" title="移除任务（先进回收站，可恢复）" data-tip="移除到回收站">${ICON.close}</button>
+      </div>
     </div>
-    <div class="t-actions">
-      ${play}
-      ${waiting ? '' : toggle}
-      <button class="icon-btn" data-act="folder" data-id="${t.id}" title="打开所在目录" data-tip="打开目录">${ICON.folder}</button>
-      <button class="icon-btn" data-act="copy" data-id="${t.id}" title="复制下载链接" data-tip="复制链接">${ICON.link}</button>
-      <button class="icon-btn danger" data-act="remove" data-id="${t.id}" title="移除任务（进回收站）" data-tip="移除">${ICON.close}</button>
-    </div>
-  </div>`;
+    ${cabHTML(t)}
+  </article>`;
 }
 
 function paintTaskList(list, visible) {
@@ -238,7 +297,7 @@ function paintTaskList(list, visible) {
   taskOrderKey = visible.map(t => t.id).join('\u0001');
 }
 
-/** 原地刷新一行：只动速度、百分比、分片宽度，不重建按钮和图片 */
+/** 原地刷新：只改数字、条宽、格子状态，不重建图片和按钮 */
 function patchTaskNode(node, t) {
   const sig = taskBaseSig(t);
   if (node.dataset.sig !== sig) {
@@ -252,48 +311,59 @@ function patchTaskNode(node, t) {
     return next;
   }
 
-  const metaEl = node.querySelector('.t-meta');
-  const meta = taskMetaHTML(t);
+  const metaEl = node.querySelector('.tk-meta');
+  const meta = metaHTML(t);
   if (metaEl && metaEl.innerHTML !== meta) metaEl.innerHTML = meta;
 
-  const prog = node.querySelector('.t-prog');
-  if (!prog) return node;
-  const bar = segBar(t);
-  const labelEl = prog.querySelector('.p-label');
-  if (labelEl && labelEl.dataset.label !== bar.label) {
-    labelEl.dataset.label = bar.label;
-    labelEl.innerHTML = `${ICON.grid} ${bar.label}`;
-  }
-  const pctEl = prog.querySelector('.p-pct');
-  const pctTxt = `${bar.pct.toFixed(0)}%`;
+  const p = pct(t);
+  const numEl = node.querySelector('.cab-num');
+  const numTxt = `${bytes(t.done || 0)} <em>/ ${bytes(t.total || 0)}</em>`;
+  if (numEl && numEl.innerHTML !== numTxt) numEl.innerHTML = numTxt;
+
+  const pctEl = node.querySelector('.cab-pct');
+  const pctTxt = p.toFixed(2) + '%';
   if (pctEl && pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
 
-  if (bar.cells) {
-    const barEl = prog.querySelector('.p-bar');
-    if (!barEl || barEl.children.length !== bar.cells.length) {
-      prog.innerHTML = progHTML(t);
-      return node;
-    }
-    bar.cells.forEach((c, i) => {
-      const seg = barEl.children[i];
-      const cls = `seg ${c.cls}`;
-      if (seg.className !== cls) seg.className = cls;
-      if (seg.title !== c.tip) seg.title = c.tip;
-      const fill = seg.firstElementChild;
-      const w = c.inner.toFixed(1) + '%';
-      if (fill && fill.style.width !== w) fill.style.width = w;
+  const fill = node.querySelector('.cab-bar > i');
+  if (fill) {
+    const w = p.toFixed(2) + '%';
+    if (fill.style.width !== w) fill.style.width = w;
+  }
+
+  const cells = node.querySelectorAll('.cab-cells .cell');
+  const segs = segsOf(t);
+  const multi = segs.length > 1;
+  if (multi) {
+    if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
+    segs.forEach((sg, i) => {
+      const st = cellState(sg, t);
+      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
+      const cell = cells[i];
+      if (cell.classList.contains(st) === false) cell.className = `cell ${st}`;
+      const w = inner.toFixed(1) + '%';
+      const bar = cell.querySelector('i');
+      if (bar && bar.style.width !== w) bar.style.width = w;
     });
-  } else {
-    const single = prog.querySelector('.single-bar');
-    if (!single) {
-      prog.innerHTML = progHTML(t);
-      return node;
+    const calEl = node.querySelector('.cab-cal');
+    if (calEl) {
+      const okN = segs.filter(s => cellState(s, t) === 'ok').length;
+      const runN = segs.filter(s => cellState(s, t) === 'run').length;
+      const txt = t.status === 'done'
+        ? '物理文件完整度 100% · 无重写'
+        : t.status === 'paused'
+          ? `已固化 ${okN} / ${segs.length} 片 · 断点已保存`
+          : `已落盘 ${okN} / ${segs.length} 片 · 活跃 ${runN}`;
+      if (calEl.textContent !== txt) calEl.textContent = txt;
     }
-    const cls = 'single-bar' + (t.status === 'done' ? ' done' : t.status === 'error' ? ' err' : '');
-    if (single.className !== cls) single.className = cls;
-    const fill = single.firstElementChild;
-    const w = bar.pct + '%';
-    if (fill && fill.style.width !== w) fill.style.width = w;
+  } else {
+    const cell = node.querySelector('.cab-cells .cell');
+    if (cell) {
+      const st = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : t.status === 'paused' ? 'hold' : 'run';
+      if (!cell.classList.contains(st)) cell.className = `cell ${st} solo`;
+      const bar = cell.querySelector('i');
+      const w = p.toFixed(1) + '%';
+      if (bar && bar.style.width !== w) bar.style.width = w;
+    }
   }
   return node;
 }
@@ -386,10 +456,16 @@ function renderTasks() {
     taskNodes.clear();
     taskOrderKey = '';
     empty.classList.add('show');
-    empty.querySelector('.empty-title').textContent = liveTasks().length ? (state.query ? '没有匹配的任务' : '这个视图里没有任务') : '还没有任务';
-    empty.querySelector('.empty-sub').textContent = liveTasks().length
-      ? '换个筛选条件，或清空筛选看全部任务'
-      : '粘贴链接后回车，或点「解析」开始；下载中可以随时暂停';
+    const noneLive = liveTasks().length === 0;
+    const archived = state.view === 'done';
+    empty.querySelector('.empty-title').textContent = noneLive
+      ? (archived ? '归档里还没有任务' : '还没有任务')
+      : (state.query ? '没有匹配的任务' : '这个视图里没有任务');
+    empty.querySelector('.empty-sub').textContent = noneLive
+      ? (archived
+        ? '任务下载完成后会自动归到这里，方便回头找文件'
+        : '粘贴链接后回车，或点「解析」开始；下载中可以随时暂停')
+      : '换个筛选条件，或清空筛选看全部任务';
   } else {
     empty.classList.remove('show');
     const visible = items.slice(0, state.limit);
@@ -407,6 +483,12 @@ function renderTasks() {
     }
   }
   const fb = document.getElementById('filterBar');
+  // 页头标题跟着视图走：进「任务归档」时不能还写着「嗅探与下载」
+  const pt = document.getElementById('pageTitle');
+  if (pt) {
+    const txt = state.view === 'done' ? '任务归档' : '嗅探与下载';
+    if (pt.textContent !== txt) pt.textContent = txt;
+  }
   if (filtering) {
     const bits = [];
     if (state.view === 'downloading') bits.push('下载中');
@@ -421,6 +503,16 @@ function renderTasks() {
 }
 
 /* ---------------- 解析 ---------------- */
+/* 图标块角标：把 "3840×2160 60fps" 压成 "2160P"，44px 方块里塞不下整串 */
+function resBadge(s) {
+  const m = String(s || '').match(/\d+\s*[×xX*]\s*(\d{3,4})/);
+  if (m) return m[1] + 'P';
+  const k = String(s || '').match(/\d{3,4}P/i);
+  if (k) return k[0].toUpperCase();
+  const t = String(s || '').split(/[\s·]+/)[0];
+  return t.slice(0, 6);
+}
+
 function resLabel(h) {
   const n = +h;
   if (n >= 2160) return '4K 2160P';
@@ -461,7 +553,7 @@ function renderAnalysis() {
       const ext = (String(q.label || '').split('·').pop() || a.fmt || '').trim();
       return {
         head: resLabel(h) + (h >= 2160 ? ' HDR' : '') + fps,
-        sub: `${ext}${q.size ? ' · ' + bytes(q.size) : ''}`,
+        sub: ext,                       // 体积只在右侧出现一次，别同一张卡写两遍
         sizeText: q.size ? bytes(q.size) : '',
         id: q.id,
         ext,
@@ -471,7 +563,7 @@ function renderAnalysis() {
   } else {
     cards = [{
       head: a.fmt || '原文件',
-      sub: (a.size ? bytes(a.size) + ' · ' : '') + (a.source === 'aria' ? '磁力 / BT' : a.source === 'ytdlp' ? '视频页面' : '直链'),
+      sub: (a.size ? '' : '体积未知 · ') + (a.source === 'aria' ? '磁力 / BT' : a.source === 'ytdlp' ? '视频页面' : '直链'),
       sizeText: a.size ? bytes(a.size) : '',
       id: null,
       ext: a.fmt || '',
@@ -504,10 +596,11 @@ function handleExternal(url, autoStart) {
 }
 
 let parsing = false;
+let adding = false;
 
 async function analyze() {
   const u = document.getElementById('urlInput').value.trim();
-  if (!u) { focusUrl(); return; }
+  if (!u) { toast('先粘一个链接再解析'); focusUrl(); return; }
   if (parsing) return;
   if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
   const btn = document.getElementById('btnParse');
@@ -546,20 +639,30 @@ function focusUrl() {
 async function startDownload() {
   const u = document.getElementById('urlInput').value.trim();
   if (!u) { focusUrl(); return; }
-  const existing = state.tasks.find(t => t.url === u && t.status !== 'removed');
-  if (existing) {
-    toast('这个链接已经在队列里了');
-    state.analysis = null;
-    document.getElementById('analysis').classList.add('hidden');
-    return;
-  }
-  const cards = state.cards || [];
-  const card = cards[state.sel] || null;
-  const a = state.analysis || {};
-  const sel = card ? card.id : null;
-  const pickExt = String((card && card.ext) || a.fmt || '').toUpperCase();
-  const kind = /^(MP3|M4A|FLAC|WAV|OPUS|AAC)$/.test(pickExt) ? 'audio' : (a.kind || null);
+  if (adding) return;
+  adding = true;
   try {
+    // 去重必须对着后端最新队列判断：本地 state 有轮询延迟，
+    // 之前就是拿着过期快照放行，结果 toast 说"已在队列"、后端又加了一条
+    if (TAURI) {
+      try {
+        const fresh = await inv('list_tasks');
+        if (Array.isArray(fresh)) state.tasks = fresh;
+      } catch (_) { }
+    }
+    const existing = state.tasks.find(t => t.url === u && t.status !== 'removed');
+    if (existing) {
+      toast('这个链接已经在队列里了，去队列里点它就行');
+      state.analysis = null;
+      document.getElementById('analysis').classList.add('hidden');
+      return;
+    }
+    const cards = state.cards || [];
+    const card = cards[state.sel] || null;
+    const a = state.analysis || {};
+    const sel = card ? card.id : null;
+    const pickExt = String((card && card.ext) || a.fmt || '').toUpperCase();
+    const kind = /^(MP3|M4A|FLAC|WAV|OPUS|AAC)$/.test(pickExt) ? 'audio' : (a.kind || null);
     // 把解析到的标题/类型/体积一并交给后端，任务卡才不会显示成 URL 尾巴和 0 B
     await inv('add_task', {
       url: u, dir: null, sel,
@@ -574,7 +677,11 @@ async function startDownload() {
     document.getElementById('analysis').classList.add('hidden');
     document.getElementById('urlInput').value = '';
     refresh();
-  } catch (e) { toast('添加失败：' + (e.message || e)); }
+  } catch (e) {
+    toast('添加失败：' + (e.message || e));
+  } finally {
+    adding = false;
+  }
 }
 
 /* ---------------- 统计与面板 ---------------- */
@@ -1032,11 +1139,21 @@ async function refresh() {
    左键移动超过阈值、且没在选文字，才把这一下判成"拖窗口"。
    这样单击仍是单击，拖选仍是拖选，只有"想移动窗口"的动作才会移窗口。 */
 function bindGlobalDrag(appWin) {
-  if (!appWin || typeof appWin.startDragging !== 'function') return;
+  if (!TAURI) return;   // 浏览器预览没有窗口 API
 
   const BLOCK = 'input, textarea, select, button, a, label, [contenteditable="true"], [data-nodrag], .no-drag';
-  const DRAG_T = 5;
+  const DRAG_T = 4;
+  const dpr = window.devicePixelRatio || 1;
   let pend = null;
+  let moved = false;
+  let lastDx = 0;
+  let lastDy = 0;
+  let raf = 0;
+
+  function flushMove() {
+    raf = 0;
+    inv('win_drag_to', { dx: lastDx, dy: lastDy }).catch(() => { });
+  }
 
   // 按住的位置是不是某层容器的滚动条，是就把这次拖动留给滚动条
   function onScrollbar(e) {
@@ -1061,27 +1178,47 @@ function bindGlobalDrag(appWin) {
     const t = e.target;
     if (!t || typeof t.closest !== 'function') return;
     if (t.closest(BLOCK)) return;
-    if (t.closest('[data-tauri-drag-region]')) return;   // 顶栏已有原生拖动，别重复触发
     if (onScrollbar(e)) return;
-    pend = { x: e.clientX, y: e.clientY };
+    // 用屏幕坐标算位移：窗口会跟着鼠标走，clientX 会因此"追不上"，screenX 不会
+    pend = { x: e.screenX, y: e.screenY };
+    moved = false;
   }, true);
 
+  // 移动：第一次超过阈值时记原点，之后按物理位移直接挪窗口（rAF 合帧，不刷 IPC）
   document.addEventListener('pointermove', (e) => {
     if (!pend) return;
-    if (Math.abs(e.clientX - pend.x) + Math.abs(e.clientY - pend.y) < DRAG_T) return;
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed && sel.toString().length > 0) { pend = null; return; }
-    pend = null;
-    try {
-      const p = appWin.startDragging();
-      if (p && typeof p.catch === 'function') p.catch(() => { });
-    } catch (err) { console.warn('startDragging failed', err); }
+    const dx = e.screenX - pend.x;
+    const dy = e.screenY - pend.y;
+    if (!moved) {
+      if (Math.abs(dx) + Math.abs(dy) < DRAG_T) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().length > 0) { pend = null; return; }
+      moved = true;
+      inv('win_drag_begin').catch(() => {
+        // 老版本内核没有手动拖窗命令，退回原生 startDragging
+        try { if (appWin && appWin.startDragging) appWin.startDragging(); } catch (_) { }
+      });
+    }
+    lastDx = dx * dpr;
+    lastDy = dy * dpr;
+    if (!raf) raf = requestAnimationFrame(flushMove);
   }, true);
 
-  const cancel = () => { pend = null; };
-  document.addEventListener('pointerup', cancel, true);
-  document.addEventListener('pointercancel', cancel, true);
-  window.addEventListener('blur', cancel);
+  const stop = () => {
+    if (moved) {
+      // 松手时最后一小段位移还压在 rAF 里，直接取消动画会让窗口停在倒数第二帧的位置
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      inv('win_drag_to', { dx: lastDx, dy: lastDy })
+        .catch(() => { })
+        .then(() => inv('win_drag_end').catch(() => { }));
+    }
+    pend = null;
+    moved = false;
+    lastDx = lastDy = 0;
+  };
+  document.addEventListener('pointerup', stop, true);
+  document.addEventListener('pointercancel', stop, true);
+  window.addEventListener('blur', stop);
 }
 
 /* ---------------- 事件 ---------------- */

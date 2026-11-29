@@ -173,6 +173,8 @@ pub struct Engine {
     pub last_save: Mutex<Option<Instant>>,
     /// 由第二个实例 / magnet 协议转发过来的链接，等前端取走
     pub pending_url: Mutex<Option<String>>,
+    /// 手动拖窗的原点（窗口左上角的物理坐标），按下时记一次
+    pub drag_origin: Mutex<Option<(i32, i32)>>,
 }
 
 impl Engine {
@@ -726,7 +728,6 @@ fn seg_mark_err(engine: &Engine, id: &str, idx: u32, msg: &str) {
 
 async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
     let sem = engine.permits.lock().unwrap().clone();
-    let _permit = sem.acquire_owned().await;
     let (url, dir, name, total, kind) = {
         let tasks = engine.tasks.lock().unwrap();
         match tasks.iter().find(|t| t.id == id) {
@@ -763,7 +764,12 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
     }
 
     loop {
-        if ctl.cancel.load(Ordering::SeqCst) || ctl.paused.load(Ordering::SeqCst) {
+        if ctl.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        // 每轮现取并发许可：挂着暂停的任务不该占着并发位，否则拖三条暂停就能堵死整个队列
+        let permit = sem.clone().acquire_owned().await;
+        if ctl.cancel.load(Ordering::SeqCst) {
             break;
         }
         let (layout, done_all) = {
@@ -813,9 +819,19 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
         if all_done || has_err {
             break;
         }
-        if ctl.paused.load(Ordering::SeqCst) || ctl.cancel.load(Ordering::SeqCst) {
+        if ctl.cancel.load(Ordering::SeqCst) {
             break;
         }
+        if ctl.paused.load(Ordering::SeqCst) {
+            // 挂起：先放开并发位，线程自己留着等——用户点「继续」只需要清掉 paused 标志，
+            // 不必再重启一次 run_task（原来那套"退出再拉起"就是继续按钮失灵的病根）
+            drop(permit);
+            while ctl.paused.load(Ordering::SeqCst) && !ctl.cancel.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            continue;
+        }
+        drop(permit);
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
@@ -996,7 +1012,8 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
         "after_move:filepath",
     ])
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    // stderr 不能丢：失败时只有 "yt-dlp 退出异常" 用户根本不知道为什么
+    .stderr(Stdio::piped());
     if let Some(f) = sel.as_deref() {
         if !f.trim().is_empty() {
             // 清晰度只选了视频轨，音频让 yt-dlp 自动配最好的，避免下出无声视频
@@ -1028,6 +1045,25 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
     });
 
     let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let tail: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(err_out) = stderr {
+        let tail2 = tail.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err_out).lines().flatten() {
+                let t = line.trim().to_string();
+                if t.is_empty() {
+                    continue;
+                }
+                let mut v = tail2.lock().unwrap();
+                v.push(t);
+                if v.len() > 6 {
+                    v.remove(0);
+                }
+            }
+        });
+    }
+    let tail3 = tail.clone();
     let eng = engine.clone();
     let tid = task_id.clone();
     std::thread::spawn(move || {
@@ -1066,6 +1102,14 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
         let status = child.wait().ok();
         eng.ytdlp_pids.lock().unwrap().remove(&tid);
         let ok = status.map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            let msg = {
+                let v = tail3.lock().unwrap();
+                v.last().cloned().unwrap_or_default()
+            };
+            let msg = if msg.is_empty() { "yt-dlp 退出异常（无错误输出）".to_string() } else { msg };
+            update_task(&eng, &tid, |t| t.error = Some(msg.chars().take(160).collect()));
+        }
         let mut size = 0u64;
         if ok {
             let (dir, name) = {
@@ -1398,7 +1442,9 @@ async fn add_task_impl(
     }
     {
         let tasks = engine.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter().find(|t| t.url == url && t.status != "removed" && t.status != "error") {
+        // 只排除"已移除"的：失败过的同链接再点一次，应该是回到那条任务重试，
+        // 而不是又长出一条同名任务（之前就是这样叠出三条互相抢文件的）
+        if let Some(t) = tasks.iter().find(|t| t.url == url && t.status != "removed") {
             return Ok(t.id.clone());
         }
     }
@@ -1583,6 +1629,8 @@ async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
         (t.source.clone(), t.gid.clone())
     };
     if source == "fast" {
+        // 分片线程是"挂起"而不是退出，正常暂停后点继续：清掉标志就够了。
+        // 只有线程真的已经不在了（重启后/异常退出）才需要重新拉起。
         let ctl = ctl_of(&state, &id);
         ctl.paused.store(false, Ordering::SeqCst);
         if !ctl.running.load(Ordering::SeqCst) {
@@ -1641,7 +1689,8 @@ async fn remove_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
     if source == "fast" {
         let ctl = ctl_of(&state, &id);
         ctl.cancel.store(true, Ordering::SeqCst);
-        ctl.paused.store(true, Ordering::SeqCst);
+        // 必须同时清掉 paused，否则挂起中的线程只认得"暂停"不会看 cancel
+        ctl.paused.store(false, Ordering::SeqCst);
     } else if source == "aria" {
         if let Some(gid) = gid {
             let _ = rpc(&state, "aria2.forceRemove", json!([gid])).await;
@@ -1744,9 +1793,7 @@ async fn resume_all(state: State<'_, Arc<Engine>>) -> Result<(), String> {
     for id in fast_ids {
         let ctl = ctl_of(&state, &id);
         ctl.paused.store(false, Ordering::SeqCst);
-        if !ctl.running.load(Ordering::SeqCst) {
-            start_fast(state.inner().clone(), id.clone());
-        }
+        start_fast(state.inner().clone(), id.clone());
     }
     {
         let mut tasks = state.tasks.lock().unwrap();
@@ -1773,6 +1820,34 @@ fn toggle_maximize(window: tauri::Window) -> Result<bool, String> {
         window.maximize().map_err(|e| e.to_string())?;
     }
     Ok(!maxed)
+}
+
+/* ============ 手动拖窗（绕开 WebView2 拖放与原生 drag region 的冲突） ============
+   Windows 上 data-tauri-drag-region / start_dragging 会被 WebView2 的 OLE 拖放
+   拦截吞掉，表现就是"整个窗口拖不动"。这里改成：按下记窗口原点 → 指针移动
+   按物理位移直接 set_position，行为可预期，也不受系统拖放开关影响。 */
+#[tauri::command]
+fn win_drag_begin(window: tauri::WebviewWindow, state: State<'_, Arc<Engine>>) -> Result<(), String> {
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    *state.drag_origin.lock().unwrap() = Some((pos.x, pos.y));
+    Ok(())
+}
+
+#[tauri::command]
+fn win_drag_to(window: tauri::WebviewWindow, state: State<'_, Arc<Engine>>, dx: f64, dy: f64) -> Result<(), String> {
+    let origin = *state.drag_origin.lock().unwrap();
+    if let Some((x, y)) = origin {
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            x + dx.round() as i32,
+            y + dy.round() as i32,
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn win_drag_end(state: State<'_, Arc<Engine>>) {
+    *state.drag_origin.lock().unwrap() = None;
 }
 
 #[tauri::command]
@@ -2963,6 +3038,7 @@ pub fn run() {
                 limiter: Arc::new(Limiter::new()),
                 last_save: Mutex::new(None),
                 pending_url: Mutex::new(None),
+                drag_origin: Mutex::new(None),
             });
             engine.limiter.set_mbps(engine.settings.lock().unwrap().limit);
 
@@ -3081,6 +3157,9 @@ pub fn run() {
             tool_versions,
             update_ytdlp,
             toggle_maximize,
+            win_drag_begin,
+            win_drag_to,
+            win_drag_end,
             hide_to_tray,
             take_pending_url,
             quit_app
@@ -3325,6 +3404,7 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
 
 
 

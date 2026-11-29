@@ -10,16 +10,16 @@
 <div class="app">
 
   <!-- ================= 顶栏 ================= -->
-  <header class="topbar" data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region>
+  <header class="topbar">
+    <div class="brand">
       <div class="logo">
         <svg viewBox="0 0 24 24"><path d="M13.2 2.6 5.2 13.8h5.8L9.6 21.4l8.2-11.4h-5.8z"/></svg>
       </div>
-      <span class="brand-name" data-tauri-drag-region>FastSave</span>
+      <span class="brand-name">FastSave</span>
       <span class="ver">v0.4</span>
     </div>
 
-    <div class="top-spacer" data-tauri-drag-region></div>
+    <div class="top-spacer"></div>
 
     <button class="icon-btn top-ico" id="btnClip2" title="剪贴板历史" data-tip="剪贴板历史">
       <svg viewBox="0 0 24 24" class="ico"><rect x="5.2" y="3.8" width="13.6" height="16.6" rx="2.8"/><path d="M9.2 3.8V2.9a1 1 0 0 1 1-1h3.6a1 1 0 0 1 1 1v0.9"/><path d="M8.6 8.8h6.8M8.6 12.2h6.8M8.6 15.6h4.2"/></svg>
@@ -105,7 +105,7 @@
 
       <div class="page-head">
         <div class="ph-left">
-          <h1>嗅探与下载</h1>
+          <h1 id="pageTitle">嗅探与下载</h1>
           <span class="qc-count" id="qCount">0 个运行中</span>
           <span class="engine-pill" id="enginePill"><i></i><b>引擎已激活</b></span>
         </div>
