@@ -136,17 +136,6 @@ function segsOf(t) {
   return (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
 }
 
-/* 单个分片格的状态：已落盘 / 下载中 / 已挂起 / 待写入 / 出错 */
-function cellState(sg, t) {
-  if (t.status === 'done') return 'ok';
-  const full = sg.total && (sg.done || 0) >= sg.total;
-  if (sg.status === 'done' || full) return 'ok';
-  if (sg.status === 'error' || t.status === 'error') return 'err';
-  if (t.status === 'paused') return sg.status === 'done' || full ? 'ok' : 'hold';
-  if (sg.status === 'active' && t.status === 'active') return 'run';
-  return 'wait';
-}
-
 function protoLine(t) {
   const n = Math.max(1, (t.segments || []).length);
   const host = hostOf(t.url);
@@ -204,31 +193,15 @@ function cabHTML(t) {
   const paused = t.status === 'paused';
   const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
 
-  let cells;
-  if (multi) {
-    cells = segs.map(sg => {
-      const st = cellState(sg, t);
-      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
-      const pctTxt = pctLabel(inner);
-      return `<span class="cell ${st}${inner < 55 ? ' dim' : ''}" style="--k:${sg.idx}" title="T${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)} · ${pctTxt}"><i style="width:${inner.toFixed(1)}%"></i><b>T${sg.idx + 1}</b><s>${pctTxt}</s></span>`;
-    }).join('');
-  } else {
-    const st = done ? 'ok' : err ? 'err' : paused ? 'hold' : 'run';
-    cells = `<span class="cell ${st} solo" title="单线程写入 · ${p.toFixed(2)}%"><i style="width:${p.toFixed(1)}%"></i><b>单线程</b><s>${pctLabel(p)}</s></span>`;
-  }
-
-  const okN = segs.filter(s => cellState(s, t) === 'ok').length;
-  const runN = segs.filter(s => cellState(s, t) === 'run').length;
-  const errN = segs.filter(s => cellState(s, t) === 'err').length;
-  const legend = multi
-    ? `<span class="lg"><i class="dot ok"></i>已落盘</span><span class="lg"><i class="dot run"></i>下载中</span><span class="lg"><i class="dot hold"></i>已挂起</span><span class="lg"><i class="dot wait"></i>待写入</span>`
-    : '';
-
   const footMid = done
     ? `物理文件完整度 100% · 无重写`
-    : paused
-      ? `已固化 ${okN} / ${n} 片 · 断点已保存`
-      : `已落盘 ${okN} / ${n} 片 · 活跃 ${runN}${errN ? ` · 重试 ${errN}` : ''}`;
+    : err
+      ? `已停下 · 已下的 ${bytes(t.done || 0)} 保留`
+      : paused
+        ? `已暂停 · 断点已保存`
+        : multi
+          ? `${n} 线程 · 每块 ≈ ${block || '…'}`
+          : `单线程直写`;
 
   return `
     <div class="cab">
@@ -238,18 +211,10 @@ function cabHTML(t) {
         <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${totalPctLabel(p)}</span>
       </div>
       <div class="cab-bar"><i style="width:${p.toFixed(2)}%"></i></div>
-      <div class="cab-seg">
-        <div class="cab-seg-head">
-          <span class="cab-seg-t">${n} 线程分段切片分布</span>
-          <em class="cab-block">${multi ? (block ? '每块 ≈ ' + block : '') : '单线程直写'}</em>
-          <span class="cab-legend">${legend}</span>
-        </div>
-        <div class="cab-cells" style="--n:${n}">${cells}</div>
-        <div class="cab-foot">
-          <span>0.00 MB <em>(起点)</em></span>
-          <span class="cab-cal">${footMid}</span>
-          <span>${bytes(total)} <em>(EOF)</em></span>
-        </div>
+      <div class="cab-foot">
+        <span>0.00 MB <em>(起点)</em></span>
+        <span class="cab-cal">${footMid}</span>
+        <span>${bytes(total)} <em>(EOF)</em></span>
       </div>
     </div>`;
 }
@@ -341,48 +306,22 @@ function patchTaskNode(node, t) {
     if (fill.style.width !== w) fill.style.width = w;
   }
 
-  const cells = node.querySelectorAll('.cab-cells .cell');
   const segs = segsOf(t);
   const multi = segs.length > 1;
-  if (multi) {
-    if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
-    segs.forEach((sg, i) => {
-      const st = cellState(sg, t);
-      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
-      const cell = cells[i];
-      const cls = `cell ${st}${inner < 55 ? ' dim' : ''}`;
-      if (cell.className !== cls) cell.className = cls;
-      const w = inner.toFixed(1) + '%';
-      const bar = cell.querySelector('i');
-      if (bar && bar.style.width !== w) bar.style.width = w;
-      const lab = cell.querySelector('s');
-      const lt = pctLabel(inner);
-      if (lab && lab.textContent !== lt) lab.textContent = lt;
-    });
-    const calEl = node.querySelector('.cab-cal');
-    if (calEl) {
-      const okN = segs.filter(s => cellState(s, t) === 'ok').length;
-      const runN = segs.filter(s => cellState(s, t) === 'run').length;
-      const txt = t.status === 'done'
-        ? '物理文件完整度 100% · 无重写'
+  const calEl = node.querySelector('.cab-cal');
+  if (calEl) {
+    const total = t.total || 0;
+    const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
+    const txt = t.status === 'done'
+      ? '物理文件完整度 100% · 无重写'
+      : t.status === 'error'
+        ? `已停下 · 已下的 ${bytes(t.done || 0)} 保留`
         : t.status === 'paused'
-          ? `已固化 ${okN} / ${segs.length} 片 · 断点已保存`
-          : `已落盘 ${okN} / ${segs.length} 片 · 活跃 ${runN}`;
-      if (calEl.textContent !== txt) calEl.textContent = txt;
-    }
-  } else {
-    const cell = node.querySelector('.cab-cells .cell');
-    if (cell) {
-      const st = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : t.status === 'paused' ? 'hold' : 'run';
-      const cls = `cell ${st} solo`;
-      if (cell.className !== cls) cell.className = cls;
-      const bar = cell.querySelector('i');
-      const w = p.toFixed(1) + '%';
-      if (bar && bar.style.width !== w) bar.style.width = w;
-      const lab = cell.querySelector('s');
-      const lt = pctLabel(p);
-      if (lab && lab.textContent !== lt) lab.textContent = lt;
-    }
+          ? '已暂停 · 断点已保存'
+          : multi
+            ? `${segs.length} 线程 · 每块 ≈ ${block || '…'}`
+            : '单线程直写';
+    if (calEl.textContent !== txt) calEl.textContent = txt;
   }
   return node;
 }
@@ -874,9 +813,9 @@ function fillSettings() {
 }
 
 const SNIFF_HINTS = {
-  ask: '只进列表，点了才下',
-  queue: '先进队列但暂停着，不占带宽',
-  auto: '命中直接开始下',
+  ask: '只进嗅探列表，点了才下',
+  queue: '自动进队列但先暂停，不占带宽',
+  auto: '命中就直接开始下载',
 };
 function setSniffHint(mode) {
   const el = document.getElementById('sniffHint');
@@ -1456,12 +1395,14 @@ function bindEvents() {
   document.getElementById('btnIssue').addEventListener('click', () => inv('open_url', { url: REPO + '/issues/new' }).catch(() => { }));
 
   // 后台 / 开机启动开关：点一下即存，失败回滚
+  // 注意：Tauri 命令参数按驼峰取名（closeToTray 而不是 close_to_tray），
+  // 写成下划线会被后端当未知字段静默忽略 —— 表现为"开关能点、但存不进去"
   const SWITCH_KEY = {
-    setCloseTray: 'close_to_tray',
-    setMinTray: 'min_to_tray',
+    setCloseTray: 'closeToTray',
+    setMinTray: 'minToTray',
     setAutostart: 'autostart',
-    setStartHidden: 'start_hidden',
-    setMagnet: 'magnet_handler',
+    setStartHidden: 'startHidden',
+    setMagnet: 'magnetHandler',
   };
   Object.keys(SWITCH_KEY).forEach(id => {
     const el = document.getElementById(id);
@@ -1477,6 +1418,7 @@ function bindEvents() {
           limit: +(document.getElementById('setLimit').value || 0),
           threads: +(document.getElementById('setThreads').value || 8),
         }, { [key]: on }));
+        fillSettings();
       } catch (e) {
         el.classList.toggle('on', !on);
         el.setAttribute('aria-checked', !on ? 'true' : 'false');
@@ -1495,7 +1437,7 @@ function bindEvents() {
       b.classList.add('on');
       b.setAttribute('aria-pressed', 'true');
       setSniffHint(b.dataset.mode);
-      saveSettings({ sniff_mode: b.dataset.mode });
+      saveSettings({ sniffMode: b.dataset.mode });
     });
   }
 
