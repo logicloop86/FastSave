@@ -464,6 +464,8 @@ function renderAnalysis() {
         sub: `${ext}${q.size ? ' · ' + bytes(q.size) : ''}`,
         sizeText: q.size ? bytes(q.size) : '',
         id: q.id,
+        ext,
+        size: q.size || 0,
       };
     });
   } else {
@@ -472,6 +474,8 @@ function renderAnalysis() {
       sub: (a.size ? bytes(a.size) + ' · ' : '') + (a.source === 'aria' ? '磁力 / BT' : a.source === 'ytdlp' ? '视频页面' : '直链'),
       sizeText: a.size ? bytes(a.size) : '',
       id: null,
+      ext: a.fmt || '',
+      size: a.size || 0,
     }];
   }
   document.getElementById('qList').innerHTML = cards.map(qCardHTML).join('');
@@ -550,9 +554,21 @@ async function startDownload() {
     return;
   }
   const cards = state.cards || [];
-  const sel = cards[state.sel] ? cards[state.sel].id : null;
+  const card = cards[state.sel] || null;
+  const a = state.analysis || {};
+  const sel = card ? card.id : null;
+  const pickExt = String((card && card.ext) || a.fmt || '').toUpperCase();
+  const kind = /^(MP3|M4A|FLAC|WAV|OPUS|AAC)$/.test(pickExt) ? 'audio' : (a.kind || null);
   try {
-    await inv('add_task', { url: u, dir: null, sel });
+    // 把解析到的标题/类型/体积一并交给后端，任务卡才不会显示成 URL 尾巴和 0 B
+    await inv('add_task', {
+      url: u, dir: null, sel,
+      name: a.name || null,
+      kind,
+      fmt: pickExt || null,
+      total: (card && card.size) || 0,
+      res: (card && card.head) || null,
+    });
     toast('已加入下载队列');
     state.analysis = null;
     document.getElementById('analysis').classList.add('hidden');
@@ -1521,6 +1537,7 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
 
 
 

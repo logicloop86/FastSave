@@ -227,6 +227,18 @@ fn rand_id(prefix: &str) -> String {
     format!("{}{:08x}", prefix, n)
 }
 
+/// 只用路径分隔符取末段，不按 '?' / '#' 切——视频标题里 " #hearts2hearts #h2h"
+/// 这种标签非常常见，按 '#' 切会把标题从中间斩断
+fn file_base(p: &str) -> String {
+    p.trim().rsplit(&['/', '\\'][..]).next().unwrap_or(p).to_string()
+}
+
+fn ext_of_file(name: &str) -> String {
+    match file_base(name).rsplit_once('.') {
+        Some((_, e)) if e.len() <= 5 => e.to_lowercase(),
+        _ => String::new(),
+    }
+}
 fn base_name(p: &str) -> String {
     let p = p.split('?').next().unwrap_or(p);
     let p = p.split('#').next().unwrap_or(p);
@@ -992,6 +1004,11 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
         }
     }
     cmd.arg(&url);
+    // yt-dlp 不认 HTTP(S)_PROXY 环境变量，系统开着代理时必须显式传 --proxy，
+    // 否则 YouTube 这类站点会卡在 0 字节不动
+    if let Some(p) = system_proxy() {
+        cmd.arg("--proxy").arg(p);
+    }
 
     platform::hide_console(&mut cmd);
     let mut child = match cmd.spawn() {
@@ -1037,6 +1054,10 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
                 } else if let Some(idx) = line.find("[Merger] Merging formats into ") {
                     let rest = &line[idx + "[Merger] Merging formats into ".len()..];
                     set_name_from_path(&eng, &tid, rest.trim().trim_matches('"'));
+                } else if Path::new(line.trim()).is_absolute() && Path::new(line.trim()).exists() {
+                    // Windows 的绝对路径是 D:\... 不是 /...，之前只认 '/' 导致
+                    // 拿不到 after_move 的最终文件名，任务名和体积都补不上
+                    set_name_from_path(&eng, &tid, line.trim());
                 } else if line.starts_with('/') && Path::new(line.trim()).exists() {
                     set_name_from_path(&eng, &tid, line.trim());
                 }
@@ -1053,6 +1074,16 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
             };
             if let Ok(meta) = fs::metadata(Path::new(&dir).join(&name)) {
                 size = meta.len();
+            }
+            // 合并封装后扩展名会变（选的 .mp4 可能落成 .mkv），预估的名字就找不到了。
+            // 兜底：在下载目录里找"最近 15 分钟内新增、文件名主干与任务名一致"的文件。
+            if size == 0 {
+                if let Some(p) = newest_sibling(&dir, &name) {
+                    if let Ok(meta) = fs::metadata(&p) {
+                        size = meta.len();
+                    }
+                    set_name_from_path(&eng, &tid, &p);
+                }
             }
         }
         update_task(&eng, &tid, |t| {
@@ -1086,12 +1117,46 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
     });
 }
 
+/// 在目录里找刚生成、文件名主干与期望名一致的文件（合并换封装时扩展名会变）
+fn newest_sibling(dir: &str, want: &str) -> Option<String> {
+    let stem = Path::new(want).file_stem()?.to_string_lossy().to_string();
+    if stem.is_empty() {
+        return None;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(900))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for ent in fs::read_dir(dir).ok()?.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().map(|s| s.to_string_lossy().to_string()) else { continue };
+        if !name.starts_with(&stem) {
+            continue;
+        }
+        if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".aria2") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        if modified < cutoff {
+            continue;
+        }
+        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+            best = Some((modified, p.to_string_lossy().to_string()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn set_name_from_path(engine: &Arc<Engine>, id: &str, path: &str) {
-    let name = base_name(path);
+    let name = file_base(path);
     if name.is_empty() {
         return;
     }
-    let ext = ext_of(&name);
+    let ext = ext_of_file(&name);
     let (kind, fmt) = kind_of_ext(&ext);
     update_task(engine, id, |t| {
         t.name = name.clone();
@@ -1122,14 +1187,23 @@ fn ffprobe_exe() -> Option<PathBuf> {
     platform::ffprobe_exe()
 }
 
-fn probe_height(file: &Path) -> Option<u32> {
+
+/// 竖屏短视频（Shorts / 抖音）高度反而大于宽度，只报 "1920P" 会很怪，
+/// 这种情况直接写 "1080×1920" 更直观
+fn probe_dims(file: &Path) -> Option<(u32, u32)> {
     let ff = ffprobe_exe()?;
     let mut c = Command::new(ff);
-    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"])
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
         .arg(file);
     platform::hide_console(&mut c);
     let out = c.output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse::<u32>().ok()
+    let txt = String::from_utf8_lossy(&out.stdout).to_string();
+    let first = txt.lines().next()?.trim().to_string();
+    let mut it = first.split(',').map(|s| s.trim().parse::<u32>().ok());
+    match (it.next().flatten(), it.next().flatten()) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    }
 }
 
 fn spawn_thumb(engine: Arc<Engine>, id: String) {
@@ -1152,8 +1226,9 @@ fn spawn_thumb(engine: Arc<Engine>, id: String) {
             Some(f) => f,
             None => return,
         };
-        if let Some(h) = probe_height(&file) {
-            update_task(&engine, &id, |t| t.res = Some(format!("{}P", h)));
+        if let Some((w, h)) = probe_dims(&file) {
+            let label = if h > w { format!("{}×{}", w, h) } else { format!("{}P", h) };
+            update_task(&engine, &id, |t| t.res = Some(label));
         }
         let mut c = Command::new(ff);
         c.args(["-y", "-loglevel", "error", "-ss", "3", "-i"])
@@ -1297,11 +1372,21 @@ async fn sync_tasks(engine: &Arc<Engine>) {
 
 /* ============================ 命令 ============================ */
 
+#[derive(Default, Clone)]
+struct TaskMeta {
+    name: Option<String>,
+    kind: Option<String>,
+    fmt: Option<String>,
+    total: Option<u64>,
+    res: Option<String>,
+}
+
 async fn add_task_impl(
     engine: &Arc<Engine>,
     url: &str,
     dir_override: Option<String>,
     sel: Option<String>,
+    meta: TaskMeta,
     start: bool,
 ) -> Result<String, String> {
     let url = url.trim();
@@ -1350,6 +1435,35 @@ async fn add_task_impl(
         sel,
         added_at: now(),
     };
+
+    // 前端解析过的信息优先落库：避免 yt-dlp 任务显示成 URL 尾巴（YouTube 的
+    // shorts 链接就会变成 "RqIJhltqup8"）、体积 0 B、图标是文档
+    let mut had_ext = false;
+    if let Some(n) = meta.name.clone().filter(|s| !s.trim().is_empty()) {
+        task.name = n.trim().to_string();
+        let e = ext_of_file(&task.name);
+        if !e.is_empty() {
+            let (k, f) = kind_of_ext(&e);
+            task.kind = k.to_string();
+            task.fmt = f;
+            had_ext = true;
+        }
+    }
+    // 只有任务名里看不出类型时，才退回前端给的 kind/fmt；否则会被 "doc/URL" 覆盖掉
+    if !had_ext {
+        if let Some(k) = meta.kind.clone().filter(|s| !s.trim().is_empty()) {
+            task.kind = k;
+        }
+        if let Some(f) = meta.fmt.clone().filter(|s| !s.trim().is_empty()) {
+            if !f.eq_ignore_ascii_case("url") {
+                task.fmt = f.to_uppercase();
+            }
+        }
+    }
+    if let Some(t0) = meta.total.filter(|v| *v > 0) {
+        task.total = t0;
+    }
+    task.res = meta.res.clone().filter(|s| !s.trim().is_empty());
 
     if use_aria {
         if !engine.alive.load(Ordering::SeqCst) {
@@ -1423,8 +1537,14 @@ async fn add_task(
     url: String,
     dir: Option<String>,
     sel: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    fmt: Option<String>,
+    total: Option<u64>,
+    res: Option<String>,
 ) -> Result<String, String> {
-    add_task_impl(&state, &url, dir, sel, true).await
+    let meta = TaskMeta { name, kind, fmt, total, res };
+    add_task_impl(&state, &url, dir, sel, meta, true).await
 }
 
 #[tauri::command]
@@ -1544,7 +1664,7 @@ async fn restore_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), S
         tasks.iter().find(|t| t.id == id).map(|t| t.url.clone()).ok_or("任务不存在")?
     };
     state.tasks.lock().unwrap().retain(|t| t.id != id);
-    add_task_impl(&state, &url, None, None, true).await?;
+    add_task_impl(&state, &url, None, None, TaskMeta::default(), true).await?;
     state.save_tasks();
     Ok(())
 }
@@ -1758,7 +1878,7 @@ async fn add_sniff_task(state: State<'_, Arc<Engine>>, id: String) -> Result<Str
         let sniff = state.sniff.lock().unwrap();
         sniff.iter().find(|s| s.id == id).map(|s| s.url.clone()).ok_or("资源不存在")?
     };
-    let r = add_task_impl(&state, &url, None, None, true).await;
+    let r = add_task_impl(&state, &url, None, None, TaskMeta::default(), true).await;
     if r.is_ok() {
         state.sniff.lock().unwrap().retain(|s| s.id != id);
     }
@@ -1771,7 +1891,7 @@ async fn add_all_sniff(state: State<'_, Arc<Engine>>) -> Result<usize, String> {
     let urls: Vec<String> = state.sniff.lock().unwrap().iter().map(|s| s.url.clone()).collect();
     let mut n = 0usize;
     for u in urls {
-        if add_task_impl(&state, &u, None, None, true).await.is_ok() {
+        if add_task_impl(&state, &u, None, None, TaskMeta::default(), true).await.is_ok() {
             n += 1;
         }
     }
@@ -2485,7 +2605,7 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 let t = target.clone();
                 let start_now = mode == "auto";
                 tauri::async_runtime::spawn(async move {
-                    let _ = add_task_impl(&eng, &t, None, None, start_now).await;
+                    let _ = add_task_impl(&eng, &t, None, None, TaskMeta::default(), start_now).await;
                 });
             }
             let _ = req.respond(
@@ -3205,6 +3325,9 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
+
 
 
 
