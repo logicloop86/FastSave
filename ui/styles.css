@@ -68,7 +68,7 @@ body.win .topbar { padding-left: 20px; }
 }
 
 .top-search {
-  flex: 1 1 auto; max-width: 520px; height: 40px;
+  flex: 1 1 auto; max-width: 640px; height: 40px;
   display: flex; align-items: center; gap: 9px;
   padding: 0 12px;
   background: #f5f8fc;
@@ -463,7 +463,12 @@ body.win .topbar { padding-left: 20px; }
 .p-bar { flex: 1; min-width: 60px; display: flex; gap: 5px; height: 9px; }
 .seg { flex: 1; border-radius: 5px; background: #e4eaf2; }
 .seg.ok { background: #22a06b; }
-.seg.run { background: #2f8fd8; }
+.seg.run {
+  background: linear-gradient(90deg, #2f8fd8 0%, #79c8f6 45%, #2f8fd8 100%);
+  background-size: 220% 100%;
+  animation: segflow 1.1s linear infinite;
+}
+@keyframes segflow { from { background-position: 0% 0; } to { background-position: 220% 0; } }
 .seg.err { background: #e4564d; }
 .single-bar { flex: 1; min-width: 60px; height: 9px; border-radius: 5px; background: #e4eaf2; overflow: hidden; }
 .single-bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #3aa9e6, #0b6fb9); transition: width .3s ease; }
@@ -618,3 +623,5 @@ body.win .topbar { padding-left: 20px; }
   .qc-right .ghost { padding: 0 10px; }
   .qc-count { display: none; }
 }
+
+

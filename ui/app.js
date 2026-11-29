@@ -554,12 +554,6 @@ function bindEvents() {
     state.view = b.dataset.qview;
     renderTasks(); renderCounts();
   });
-  document.getElementById('btnNewTask').addEventListener('click', () => {
-    const q = document.getElementById('globalSearch').value.trim();
-    if (/^(https?:\/\/|magnet:)/.test(q)) { document.getElementById('urlInput').value = q; document.getElementById('globalSearch').value = ''; state.query = ''; renderTasks(); }
-    focusUrl();
-  });
-
   // 全局搜索
   const search = document.getElementById('globalSearch');
   search.addEventListener('input', () => { state.query = search.value.trim(); renderTasks(); });

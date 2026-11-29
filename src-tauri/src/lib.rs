@@ -86,7 +86,7 @@ pub struct SniffItem {
 pub struct Settings {
     pub dir: String,
     pub concurrency: u32,
-    pub limit: u32, // MB/s，0 为不限
+    pub limit: f64, // MB/s，0 为不限
     #[serde(default = "default_threads")]
     pub threads: u32, // 每个任务的切片（并发连接）数
 }
@@ -97,7 +97,7 @@ fn default_threads() -> u32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { dir: String::new(), concurrency: 3, limit: 0, threads: 8 }
+        Settings { dir: String::new(), concurrency: 3, limit: 0.0, threads: 8 }
     }
 }
 
@@ -406,8 +406,8 @@ impl Limiter {
             st: tokio::sync::Mutex::new((Instant::now(), 0.0)),
         }
     }
-    fn set_mbps(&self, mb: u32) {
-        self.bps.store(mb as u64 * 1024 * 1024, Ordering::SeqCst);
+    fn set_mbps(&self, mb: f64) {
+        self.bps.store((mb * 1024.0 * 1024.0) as u64, Ordering::SeqCst);
     }
     async fn take(&self, bytes: u64) {
         let bps = self.bps.load(Ordering::SeqCst);
@@ -793,8 +793,8 @@ fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
         "--quiet=true",
         "--check-certificate=false",
     ]);
-    if limit > 0 {
-        cmd.arg(format!("--max-overall-download-limit={}K", limit * 1024));
+    if limit > 0.0 {
+        cmd.arg(format!("--max-overall-download-limit={}K", (limit * 1024.0) as u32));
     }
     if let Some(px) = system_proxy() {
         cmd.arg(format!("--all-proxy={px}"));
@@ -1812,7 +1812,7 @@ async fn set_settings(
     state: State<'_, Arc<Engine>>,
     dir: Option<String>,
     concurrency: Option<u32>,
-    limit: Option<u32>,
+    limit: Option<f64>,
     threads: Option<u32>,
 ) -> Result<Settings, String> {
     {
@@ -1843,7 +1843,7 @@ async fn set_settings(
         let s = state.settings.lock().unwrap().clone();
         let opts = json!({
             "max-concurrent-downloads": s.concurrency.to_string(),
-            "max-overall-download-limit": (s.limit as u64 * 1024).to_string() + "K",
+            "max-overall-download-limit": ((s.limit * 1024.0) as u64).to_string() + "K",
         });
         let _ = rpc(&state, "aria2.changeGlobalOption", json!([opts])).await;
     }
@@ -1897,6 +1897,15 @@ fn project_dir() -> PathBuf {
 }
 
 fn home_dir() -> PathBuf {
+    // Windows 没有 HOME，只有 USERPROFILE；缺了它默认目录会变成 "."，下载文件就落到当前工作目录
+    #[cfg(windows)]
+    {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            if !p.is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+    }
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
@@ -1999,6 +2008,18 @@ fn start_sniff_server(engine: Arc<Engine>) {
             }
         };
         for mut req in server.incoming_requests() {
+            let h = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
+            // 浏览器扩展的 content script 走页面源发请求，必须放行 CORS 预检
+            if req.method() == &tiny_http::Method::Options {
+                let _ = req.respond(
+                    tiny_http::Response::empty(204)
+                        .with_header(h("Access-Control-Allow-Origin", "*"))
+                        .with_header(h("Access-Control-Allow-Methods", "POST, OPTIONS"))
+                        .with_header(h("Access-Control-Allow-Headers", "content-type, x-dl-token"))
+                        .with_header(h("Access-Control-Max-Age", "86400")),
+                );
+                continue;
+            }
             let url_path = req.url().to_string();
             let token = req
                 .headers()
@@ -2011,7 +2032,9 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 continue;
             }
             if token != "fastsave-local" {
-                let _ = req.respond(tiny_http::Response::from_string("{\"ok\":false}").with_status_code(403));
+                let _ = req.respond(
+                    tiny_http::Response::from_string("{\"ok\":false}").with_status_code(403).with_header(h("Access-Control-Allow-Origin", "*")),
+                );
                 continue;
             }
             let mut body = String::new();
@@ -2021,7 +2044,12 @@ fn start_sniff_server(engine: Arc<Engine>) {
             let page = parsed.get("pageUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if src.is_empty() && page.is_empty() {
-                let _ = req.respond(tiny_http::Response::from_string("{\"ok\":false,\"error\":\"缺少链接\"}").with_status_code(400));
+                let _ = req.respond(
+                    tiny_http::Response::from_string("{\"ok\":false,\"error\":\"缺少链接\"}")
+                        .with_status_code(400)
+                        .with_header(h("Content-Type", "application/json"))
+                        .with_header(h("Access-Control-Allow-Origin", "*")),
+                );
                 continue;
             }
             let target = if src.is_empty() { page.clone() } else { src.clone() };
@@ -2035,9 +2063,9 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 let _ = add_task_impl(&eng, &t, None, None).await;
             });
             let _ = req.respond(
-                tiny_http::Response::from_string("{\"ok\":true}").with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
-                ),
+                tiny_http::Response::from_string("{\"ok\":true}")
+                    .with_header(h("Content-Type", "application/json"))
+                    .with_header(h("Access-Control-Allow-Origin", "*")),
             );
         }
     });
@@ -2068,12 +2096,12 @@ pub fn run() {
                     let sf = mon.scale_factor();
                     let mw = mon.size().width as f64 / sf;
                     let mh = mon.size().height as f64 / sf;
-                    let w = 1200.0_f64.min(mw * 0.96);
-                    let h = 780.0_f64.min(mh * 0.92);
+                    let w = 1024.0_f64.min(mw * 0.96);
+                    let h = 680.0_f64.min(mh * 0.92);
                     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
                     let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
-                        1040.0_f64.min(mw * 0.9),
-                        680.0_f64.min(mh * 0.85),
+                        900.0_f64.min(mw * 0.9),
+                        600.0_f64.min(mh * 0.85),
                     ))));
                     let _ = win.center();
                 }
@@ -2086,7 +2114,7 @@ pub fn run() {
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            if settings.dir.is_empty() {
+            if settings.dir.is_empty() || settings.dir.starts_with('.') {
                 settings.dir = default_download_dir().to_string_lossy().to_string();
             }
             let mut tasks: Vec<Task> = fs::read_to_string(data_dir.join("tasks.json"))
@@ -2201,3 +2229,5 @@ pub fn run() {
             }
         });
 }
+
+
