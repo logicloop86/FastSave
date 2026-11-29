@@ -1149,21 +1149,23 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   transition: width .3s ease;
 }
 
-/* 分段视觉条：只有颜色和动画，不放任何文字（编号/百分比会把它变成表盘） */
+/* 分段进度条：每块是独立线程的一根进度，色相从红走到绿，数字只标自己的百分比 */
 .cab-cells {
   display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr));
   gap: 3px; margin: 0 0 1px;
 }
 .cell {
-  position: relative; height: 15px; border-radius: 4px;
-  background: #eaf0f7; overflow: hidden;
-  box-shadow: inset 0 0 0 1px rgba(20, 60, 110, .05);
+  position: relative; height: 18px; border-radius: 4px;
+  background: #eef3f9; overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(20, 60, 110, .07);
   transition: background .25s ease;
 }
+/* 填充是一段 红→当前色 的横向渐变：越往后推进，右端从橙黄走到绿，满格即全绿 */
 .cell i {
-  position: absolute; left: 0; top: 0; bottom: 0; width: 0;
-  background: linear-gradient(180deg, #4b96e6, #1c66c2);
-  transition: width .2s linear;
+  position: absolute; left: 0; top: 0; bottom: 0; width: var(--left, 0%);
+  background: linear-gradient(90deg, #e05447 0%, hsl(var(--tip, 140) 62% 45%) 100%);
+  transition: width .28s linear, background .3s linear;
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, .55);
 }
 /* 下载中的块：斜向高光循环扫过，每块错开节奏，形成"多线程在跑"的流动感 */
 .cell.run i::after {
@@ -1173,9 +1175,6 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   animation: cabSweep 1.45s linear infinite;
   animation-delay: calc(var(--k, 0) * 85ms);
 }
-/* 推进面：填充右缘一道亮边，让人看到"进度针"在往前走 */
-.cell.run i { box-shadow: 2px 0 7px rgba(62, 142, 226, .55), inset -1px 0 0 rgba(255, 255, 255, .75); }
-.cell.run.dim i { background: linear-gradient(180deg, #5fa5ec, #2a72c9); }
 /* 还没轮到的块也不死：极淡的呼吸，表示引擎在推数据但这一片还在等 */
 .cell.wait::after {
   content: ''; position: absolute; inset: 0;
@@ -1186,16 +1185,29 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 }
 @keyframes cabSweep { to { transform: translateX(100%); } }
 
-.cell.ok { background: transparent; }
+/* 自己的百分比：贴右缘的小标签，任何底色上都读得清 */
+.cell b {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  height: 13px; padding: 0 4px; border-radius: 3px;
+  background: rgba(255, 255, 255, .82);
+  box-shadow: 0 0 0 1px rgba(20, 60, 110, .06);
+  font: 600 9.5px/13px "SF Pro Text", "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums; letter-spacing: .2px;
+  color: #4f6478; pointer-events: none;
+}
+
+.cell.ok { background: #e4f6ec; }
 .cell.ok i {
-  width: 100% !important;
+  width: 100%;
   background: linear-gradient(180deg, #1ba06e, #0d7a4f);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28);
 }
+.cell.ok b { display: none; }
 .cell.hold { background: #fbf1de; }
-.cell.hold i { background: linear-gradient(180deg, #f2c569, #dfa032); }
+.cell.hold i { background: linear-gradient(180deg, #f2c569, #dfa032); box-shadow: none; }
+.cell.hold b { color: #8a6a26; }
 .cell.err { background: #fbe6e3; }
-.cell.err i { background: linear-gradient(180deg, #eb837a, #cf4a40); }
+.cell.err i { background: linear-gradient(180deg, #eb837a, #cf4a40); box-shadow: none; }
 
 .cab-foot {
   display: flex; align-items: center; justify-content: space-between;

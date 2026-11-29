@@ -193,11 +193,13 @@ function cabHTML(t) {
   const paused = t.status === 'paused';
   const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
 
-  // 分段条只做视觉：无编号、无文字，靠颜色和扫光表达"多线程同时在动"
+  // 分段条只做视觉：每块一根自己的进度，色相从红走到绿，数字只标自己的百分比
   const cells = (multi ? segs : [{ idx: 0, done: t.done || 0, total: total, status: '' }]).map((sg, i) => {
     const st = stripState(sg, t);
     const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
-    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}" style="--k:${sg.idx != null ? sg.idx : i}"><i style="width:${inner.toFixed(2)}%"></i></span>`;
+    const hi = inner >= 84;
+    const tip = Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72));
+    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${hi ? ' hi' : ''}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i><b>${Math.round(inner)}%</b></span>`;
   }).join('');
 
   const footMid = done
@@ -328,25 +330,26 @@ function patchTaskNode(node, t) {
   const segs = segsOf(t);
   const multi = segs.length > 1;
   const cells = node.querySelectorAll('.cab-cells .cell');
+  const paint = (cell, st, inner) => {
+    const cls = `cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${inner >= 84 ? ' hi' : ''}`;
+    if (cell.className !== cls) cell.className = cls;
+    const left = inner.toFixed(2) + '%';
+    if (cell.style.getPropertyValue('--left') !== left) cell.style.setProperty('--left', left);
+    const tip = String(Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72)));
+    if (cell.style.getPropertyValue('--tip') !== tip) cell.style.setProperty('--tip', tip);
+    const lab = cell.querySelector('b');
+    const txt = Math.round(inner) + '%';
+    if (lab && lab.textContent !== txt) lab.textContent = txt;
+  };
   if (multi) {
     if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
     segs.forEach((sg, i) => {
       const st = stripState(sg, t);
       const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
-      const cell = cells[i];
-      const cls = `cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}`;
-      if (cell.className !== cls) cell.className = cls;
-      const seg = cell.querySelector('i');
-      const w = inner.toFixed(2) + '%';
-      if (seg && seg.style.width !== w) seg.style.width = w;
+      paint(cells[i], st, inner);
     });
   } else if (cells[0]) {
-    const st = stripState({ done: t.done, total: t.total, status: '' }, t);
-    const cls = `cell ${st}${st === 'run' && p < 45 ? ' dim' : ''}`;
-    if (cells[0].className !== cls) cells[0].className = cls;
-    const seg = cells[0].querySelector('i');
-    const w = p.toFixed(2) + '%';
-    if (seg && seg.style.width !== w) seg.style.width = w;
+    paint(cells[0], stripState({ done: t.done, total: t.total, status: '' }, t), p);
   }
 
   const calEl = node.querySelector('.cab-cal');
