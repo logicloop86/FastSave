@@ -166,6 +166,8 @@ pub struct Engine {
     pub settings: Mutex<Settings>,
     pub aria: Mutex<Option<Child>>,
     pub ytdlp_pids: Mutex<HashMap<String, u32>>,
+    /// 每个 yt-dlp 任务已经自动重连了几次（成功一次就清零）
+    pub ytdlp_tries: Mutex<HashMap<String, u32>>,
     pub alive: AtomicBool,
     pub bin_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -847,6 +849,7 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
         }
     }
 
+    let mut rounds = 0u32;
     loop {
         if ctl.cancel.load(Ordering::SeqCst) {
             break;
@@ -893,8 +896,33 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
                 None => (false, false),
             }
         };
-        if all_done || has_err {
+        if all_done {
             break;
+        }
+        if has_err {
+            // 整轮都栽了（403、连接被重置、源站临时抽风）：把出错的分片复位，退避几秒再来一轮，
+            // 最多重连 2 次；用户手动暂停/移除时不算失败
+            rounds += 1;
+            if rounds > 2 || ctl.cancel.load(Ordering::SeqCst) || ctl.paused.load(Ordering::SeqCst) {
+                break;
+            }
+            let wait = 2u64.pow(rounds) + 1;
+            {
+                let mut tasks = engine.tasks.lock().unwrap();
+                if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                    for sg in t.segments.iter_mut() {
+                        if sg.status == "error" {
+                            sg.status = "paused".into();
+                        }
+                    }
+                    t.status = "active".into();
+                    t.error = Some(format!("第 {rounds} 次中断，{wait} 秒后自动重连"));
+                }
+            }
+            engine.save_tasks();
+            drop(permit);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            continue;
         }
         if ctl.cancel.load(Ordering::SeqCst) {
             break;
@@ -1107,6 +1135,11 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
     if let Some(p) = system_proxy() {
         cmd.arg("--proxy").arg(p);
     }
+    // YouTube 的签名/挑战要靠 JS 运行时解，yt-dlp 默认只认 deno。
+    // 找到哪个就显式指定哪个，否则 YouTube 全站直接失败
+    if let Some((kind, path)) = js_runtime() {
+        cmd.arg("--js-runtimes").arg(format!("{}:{}", kind, path.display()));
+    }
 
     platform::hide_console(&mut cmd);
     let mut child = match cmd.spawn() {
@@ -1188,7 +1221,11 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
                 let v = tail3.lock().unwrap();
                 v.last().cloned().unwrap_or_default()
             };
-            let msg = if msg.is_empty() { "yt-dlp 退出异常（无错误输出）".to_string() } else { msg };
+            let mut msg = if msg.is_empty() { "yt-dlp 退出异常（无错误输出）".to_string() } else { msg };
+            // 这条 warning 是"缺 JS 运行时"，报错文本对用户没意义，换成能自救的说法
+            if msg.contains("JavaScript runtime") {
+                msg = "YouTube 解析需要 JS 运行时（deno）。程序正在后台自动补装，装好后点「继续下载」重试".to_string();
+            }
             update_task(&eng, &tid, |t| t.error = Some(msg.chars().take(160).collect()));
         }
         let mut size = 0u64;
@@ -1230,6 +1267,39 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
             }
         });
         eng.save_tasks();
+        // 失败自动重连：网络抽风、源站临时 403 这类问题，隔几秒再来一遍通常就好了。
+        // 连着重试 3 次都失败才算真失败（用户手动暂停/移除的不算）
+        if !ok {
+            let tries = {
+                let mut m = eng.ytdlp_tries.lock().unwrap();
+                let e = m.entry(tid.clone()).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let alive = {
+                let tasks = eng.tasks.lock().unwrap();
+                tasks.iter().find(|t| t.id == tid).map(|t| t.status != "paused" && t.status != "removed").unwrap_or(false)
+            };
+            if alive && tries <= 3 {
+                let wait = 2u64.pow(tries as u32) + 1;
+                let reason = {
+                    let v = tail3.lock().unwrap();
+                    v.last().cloned().unwrap_or_default().chars().take(120).collect::<String>()
+                };
+                update_task(&eng, &tid, |t| {
+                    t.status = "active".into();
+                    t.done = 0;
+                    t.speed = 0;
+                    t.error = Some(format!("第 {tries} 次中断，{wait} 秒后自动重连 · {reason}"));
+                });
+                eng.save_tasks();
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                spawn_ytdlp(eng.clone(), tid.clone());
+                return;
+            }
+        } else {
+            eng.ytdlp_tries.lock().unwrap().remove(&tid);
+        }
         if ok {
             let video = {
                 let tasks = eng.tasks.lock().unwrap();
@@ -2597,6 +2667,66 @@ fn default_download_dir() -> PathBuf {
     home_dir().join("Downloads")
 }
 
+/// yt-dlp 2025 之后解析 YouTube 的签名必须有一个 JS 运行时，而且默认只认 deno。
+/// 优先用我们自己的 bin 里的 deno，其次用 PATH 里的 node / deno；都没有就返回 None。
+fn js_runtime() -> Option<(String, PathBuf)> {
+    let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    let local = bin_dir().join(exe_name);
+    if local.exists() {
+        return Some(("deno".to_string(), local));
+    }
+    let names: [&str; 2] = if cfg!(windows) { ["node.exe", "deno.exe"] } else { ["node", "deno"] };
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    for dir in std::env::var("PATH").unwrap_or_default().split(sep) {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        for n in names {
+            let p = Path::new(dir).join(n);
+            if p.is_file() {
+                let kind = if n.starts_with("node") { "node" } else { "deno" };
+                return Some((kind.to_string(), p));
+            }
+        }
+    }
+    None
+}
+
+/// 首次启动时补一个 deno 到 bin 目录（~45MB，走系统代理，失败就静默跳过，
+/// 只是 YouTube 这类站点会继续提示"缺少 JS 运行时"）
+fn provision_deno() {
+    let exe = bin_dir().join(if cfg!(windows) { "deno.exe" } else { "deno" });
+    if exe.exists() || !cfg!(windows) {
+        return;
+    }
+    if js_runtime().is_some() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let bin = bin_dir();
+        let _ = fs::create_dir_all(&bin);
+        let zip = bin.join("deno.zip");
+        let url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+        let mut c = Command::new("curl.exe");
+        c.args(["-L", "--fail", "--silent", "--show-error", "-o"])
+            .arg(&zip)
+            .arg(url);
+        // 走代理时 schannel 会去查证书吊销列表，查不通就直接失败（CRYPT_E_REVOCATION_OFFLINE），
+        // 必须关掉这个检查
+        c.arg("--ssl-no-revoke");
+        if let Some(p) = system_proxy() {
+            c.arg("--proxy").arg(p);
+        }
+        let _ = platform::hide_console(&mut c).status();
+        if !zip.exists() {
+            return;
+        }
+        // Windows 10 起自带 bsdtar，能直接解 zip，省掉一个 zip 依赖
+        let _ = platform::hide_console(Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&bin)).status();
+        let _ = fs::remove_file(&zip);
+    });
+}
+
 /// 取系统代理：优先环境变量，其次 Windows 的 WinINET 设置（Clash / v2rayN 等都会写这里）。
 /// 国内机器上直连常常失败，下载器必须显式带上代理，否则大厂 CDN 之外一律超时。
 fn system_proxy() -> Option<String> {
@@ -3011,6 +3141,7 @@ pub fn run() {
     let incoming = incoming_url.clone();
     tauri::Builder::default()
         .setup(move |app| {
+            provision_deno();
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
             fs::create_dir_all(&data_dir).ok();
@@ -3114,6 +3245,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 aria: Mutex::new(None),
                 ytdlp_pids: Mutex::new(HashMap::new()),
+            ytdlp_tries: Mutex::new(HashMap::new()),
                 alive: AtomicBool::new(false),
                 bin_dir: aria.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_else(bin_dir),
                 data_dir: data_dir.clone(),
@@ -3395,6 +3527,7 @@ mod resume_tests {
             settings: Mutex::new(Settings { dir: dir.to_string_lossy().to_string(), concurrency: 2, limit: 0.0, threads: 2 }),
             aria: Mutex::new(None),
             ytdlp_pids: Mutex::new(HashMap::new()),
+            ytdlp_tries: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(false),
             bin_dir: dir.to_path_buf(),
             data_dir: dir.to_path_buf(),

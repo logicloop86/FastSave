@@ -149,7 +149,7 @@ function protoLine(t) {
 
 function pillsHTML(t) {
   const p = [];
-  if (t.status === 'active') p.push('<span class="pill run">下载中</span>');
+  if (t.status === 'active') p.push(t.error ? '<span class="pill hold">重连中</span>' : '<span class="pill run">下载中</span>');
   if (t.status === 'paused') p.push('<span class="pill hold">已暂停</span>');
   if (t.status === 'done') p.push('<span class="pill ok">已完成</span>');
   if (t.status === 'error') p.push('<span class="pill err">失败</span>');
@@ -181,6 +181,7 @@ function metaHTML(t) {
   }
   const host = hostOf(t.url);
   if (t.status === 'error' && t.error) kv.push(`<span class="kv err">${esc(t.error)}</span>`);
+  else if (t.status === 'active' && t.error) kv.push(`<span class="kv err">${esc(t.error)}</span>`);
   return kv.join('<span class="kv-sep">·</span>');
 }
 
