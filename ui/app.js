@@ -556,6 +556,7 @@ function fillSettings() {
   document.getElementById('setConcurrency').value = s.concurrency ?? 3;
   document.getElementById('setLimit').value = s.limit ?? 0;
   document.getElementById('setThreads').value = s.threads ?? 8;
+  if (state.update && state.update.current) document.getElementById('verNow').textContent = 'v' + state.update.current;
   const tg = (id, on) => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -573,6 +574,119 @@ function fillSettings() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
+}
+
+/* ---------------- 版本与更新 ------------- */
+const UPDATE_API = 'https://api.github.com/repos/logicloop86/FastSave/releases/latest';
+const RELEASES_PAGE = 'https://github.com/logicloop86/FastSave/releases';
+const MY_VERSION = '0.4.0';
+
+function versionOf(i) { return (String(i).match(/\d+/g) || []).map(Number); }
+function isNewer(a, b) {
+  const pa = versionOf(a), pb = versionOf(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+const UPD_TTL = 6 * 3600 * 1000;
+function readUpdCache() {
+  try {
+    const c = JSON.parse(localStorage.getItem('fs_upd') || 'null');
+    return c && c.info && Date.now() - c.at < UPD_TTL ? c.info : null;
+  } catch { return null; }
+}
+function writeUpdCache(info) {
+  try { localStorage.setItem('fs_upd', JSON.stringify({ at: Date.now(), info })); } catch { }
+}
+
+/* 走 WebView 的 fetch（会自动用系统代理），只读 GitHub 公开 releases 接口 */
+async function checkUpdate(manual) {
+  if (!manual) {
+    const cached = readUpdCache();
+    if (cached) {
+      state.update = cached;
+      if (cached.newer) markNewVersion(cached);
+      return;
+    }
+  }
+  const btn = document.getElementById('btnCheckUpd');
+  if (btn && manual) { btn.disabled = true; btn.textContent = '检查中…'; }
+  try {
+    const r = await fetch(UPDATE_API, { headers: { Accept: 'application/vnd.github+json' } });
+    if (r.status === 404) throw new Error('仓库还没有发布 Release，暂时没有可查的版本');
+    if (r.status === 403) throw new Error('GitHub 接口被限流了（403），过一会儿再试，或直接去 Releases 页');
+    if (r.status === 401) throw new Error('GitHub 接口需要登录（401）');
+    if (!r.ok) throw new Error('GitHub 返回 ' + r.status);
+    const j = await r.json();
+    const latest = String(j.tag_name || '').replace(/^v/i, '');
+    const info = {
+      current: MY_VERSION,
+      latest,
+      newer: !!latest && isNewer(latest, MY_VERSION),
+      notes: String(j.body || ''),
+      url: j.html_url || RELEASES_PAGE,
+      published: String(j.published_at || ''),
+    };
+    state.update = info;
+    writeUpdCache(info);
+    if (manual || info.newer) renderUpdateBox(info);
+    if (info.newer) markNewVersion(info);
+  } catch (e) {
+    if (manual) renderUpdateBox(null, String((e && e.message) || e));
+  } finally {
+    if (btn && manual) { btn.disabled = false; btn.textContent = '检查更新'; }
+  }
+}
+
+function renderUpdateBox(info, err) {
+  const box = document.getElementById('updBox');
+  if (!box) return;
+  if (err) {
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="upd-err">${esc(err)}</div>
+      <div class="upd-foot"><button class="ghost sm" id="btnRelPage">打开发布页看看</button></div>`;
+    const p = document.getElementById('btnRelPage');
+    if (p) p.addEventListener('click', () => inv('open_url', { url: RELEASES_PAGE }).catch(() => { }));
+    return;
+  }
+  if (!info) return;
+  if (!info.newer) {
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="upd-ok">已是最新版本（v${esc(info.current)}），没有可更新的内容。</div>`;
+    return;
+  }
+  const lines = String(info.notes || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 20);
+  let bullets = 0;
+  const notes = lines.map((line) => {
+    const clean = line.replace(/`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    if (/^#{1,6}\s/.test(clean)) return `<div class="upd-sec">${esc(clean.replace(/^#{1,6}\s+/, ''))}</div>`;
+    const body = clean.replace(/^[-*+]\s+|^\d+\.\s+/, '');
+    if (/^[-*+]\s|^\d+\.\s/.test(clean)) {
+      if (bullets >= 6) return '';
+      bullets += 1;
+      return `<div class="upd-li">${esc(body)}</div>`;
+    }
+    return `<div class="upd-li upd-plain">${esc(body)}</div>`;
+  }).join('');
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="upd-head"><b>发现新版本 v${esc(info.latest)}</b><span>当前 v${esc(info.current)}</span></div>
+    <div class="upd-notes">${notes || '<div class="upd-li upd-plain">这个版本没有写更新说明</div>'}</div>
+    <div class="upd-foot"><button class="btn-run" id="btnUpdGo">去下载 v${esc(info.latest)}</button></div>`;
+  const go = document.getElementById('btnUpdGo');
+  if (go) go.addEventListener('click', () => inv('open_url', { url: info.url }).catch(() => { }));
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+function markNewVersion(info) {
+  const badge = document.getElementById('verBadge');
+  if (!badge) return;
+  badge.textContent = '有新版本';
+  badge.classList.add('ver-new');
+  badge.title = `v${info.latest} 可用，点开偏好设置查看`;
 }
 
 /* 队列页顶部的「嗅探到 N 个资源」提示条：只提醒，不打断 */
@@ -844,6 +958,7 @@ function bindEvents() {
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
   document.getElementById('btnQuit').addEventListener('click', () => inv('quit_app').catch(() => { }));
+  document.getElementById('btnCheckUpd').addEventListener('click', () => checkUpdate(true));
   const REPO = 'https://github.com/logicloop86/FastSave';
   document.getElementById('btnRepo').addEventListener('click', () => inv('open_url', { url: REPO }).catch(() => { }));
   document.getElementById('btnIssue').addEventListener('click', () => inv('open_url', { url: REPO + '/issues/new' }).catch(() => { }));
@@ -1058,10 +1173,15 @@ async function boot() {
     await loadSettings();
     await refresh();
     setInterval(refresh, 1000);
+  setTimeout(() => checkUpdate(false), 4500);
   }
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
+
+
+
 
 
 

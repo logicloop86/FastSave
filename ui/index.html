@@ -92,7 +92,7 @@
         <button class="pref-row" data-open="setModal">
           <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M12 3.6v2.4M12 18v2.4M4.8 7.8l2 1.2M17.2 15l2 1.2M4.8 16.2l2-1.2M17.2 9l2-1.2"/></svg>
           偏好设置
-          <span class="ver">v0.4</span>
+          <span class="ver" id="verBadge">v0.4</span>
         </button>
       </div>
     </aside>
@@ -289,6 +289,11 @@
         <button class="ghost sm" id="btnRepo">GitHub 主页</button>
         <button class="ghost sm" id="btnIssue">提 Issue</button>
       </div></div>
+      <div class="set-row"><label>当前版本</label><div class="r">
+        <span class="mono" id="verNow">v0.4.0</span>
+        <button class="ghost sm" id="btnCheckUpd">检查更新</button>
+      </div></div>
+      <div class="upd-box hidden" id="updBox"></div>
     </div>
     <div class="modal-foot"><button class="ghost sm" id="btnQuit">退出应用</button><span class="hint">改完自动保存</span><button class="btn-primary" data-close="setModal">完成</button></div>
   </div>
@@ -325,6 +330,7 @@
 <script src="app.js"></script>
 </body>
 </html>
+
 
 
 
