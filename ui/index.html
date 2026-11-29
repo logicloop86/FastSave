@@ -16,22 +16,32 @@
         <svg viewBox="0 0 24 24"><path d="M13.2 2.6 5.2 13.8h5.8L9.6 21.4l8.2-11.4h-5.8z"/></svg>
       </div>
       <span class="brand-name" data-tauri-drag-region>FastSave</span>
+      <span class="ver">v0.4</span>
     </div>
-
-    <nav class="tabs" id="navTabs">
-      <button class="tab active" data-tab="queue">下载队列</button>
-      <button class="tab" data-tab="sniff">资源嗅探<span class="tab-badge" id="tabSniff">0</span></button>
-      <button class="tab" data-tab="settings">设置</button>
-    </nav>
 
     <div class="top-search">
       <svg viewBox="0 0 24 24" class="ico"><circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.4 15.4 20 20"/></svg>
       <input id="globalSearch" type="text" spellcheck="false" autocomplete="off"
-             placeholder="粘贴下载链接或搜索任务…" />
+             placeholder="搜索任务，或粘贴磁力 / 视频链接…" />
       <kbd class="kbd">⌘K</kbd>
     </div>
 
     <div class="top-actions">
+      <button class="pill" id="btnSniffPill" data-open="sniffModal">
+        <i class="live-dot"></i>嗅探队列<b id="tabSniff">0</b>
+      </button>
+      <span class="pill mono-pill">
+        <svg viewBox="0 0 24 24" class="ico"><rect x="4" y="6" width="16" height="12" rx="2.4"/><path d="M8 10.4h3M8 13.6h5"/></svg>
+        <span><b id="poolNow">0</b>/<b id="poolMax">16</b></span>
+      </span>
+      <button class="pill" id="btnClip">
+        <svg viewBox="0 0 24 24" class="ico"><rect x="6.4" y="4.6" width="11.2" height="14.8" rx="2"/><path d="M9.4 4.6V3.4h5.2v1.2"/><path d="M9.4 10.4h5.2M9.4 14.2h5.2"/></svg>
+        剪贴板历史
+      </button>
+      <i class="top-sep"></i>
+      <button class="icon-top" id="btnSettings" title="设置">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.4v2.2M12 18.4v2.2M4.9 7.9l1.9 1.1M17.2 15l1.9 1.1M4.9 16.1l1.9-1.1M17.2 9l1.9-1.1"/></svg>
+      </button>
       <button class="btn-new" id="btnNewTask">
         <svg viewBox="0 0 24 24" class="ico"><path d="M12 5v14M5 12h14"/></svg>新建任务
       </button>
@@ -39,72 +49,92 @@
     </div>
   </header>
 
-  <!-- ================= 主体：侧栏 + 工作区 ================= -->
   <main class="shell">
 
+    <!-- ================= 左侧栏 ================= -->
     <aside class="sidebar">
       <div class="side-block">
-        <div class="side-label">任务视图</div>
+        <div class="side-label">核心功能</div>
         <nav class="side-list" id="sideNav">
           <button class="side-item active" data-view="all">
-            <svg viewBox="0 0 24 24" class="ico"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M8 10.5h8M8 14h5"/></svg>
-            <span>全部任务</span><em id="cntAll">0</em>
-          </button>
-          <button class="side-item" data-view="downloading">
-            <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v6.2"/><path d="m9.2 11.4 2.8 2.8 2.8-2.8"/></svg>
-            <span>下载中</span><em id="cntDown">0</em>
+            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v6.2"/><path d="m9.2 11.4 2.8 2.8 2.8-2.8"/></svg></i>
+            <span>下载与嗅探</span><em id="cntAll">0</em>
           </button>
           <button class="side-item" data-view="done">
-            <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="8"/><path d="m8.6 12.2 2.4 2.4 4.4-4.8"/></svg>
-            <span>已完成</span><em id="cntDone">0</em>
+            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M4.8 6.4h6l1.8 2h6.6v9.2H4.8z"/><path d="M8 12.6h5M8 15.2h3"/></svg></i>
+            <span>任务归档</span><em id="cntDone">0</em>
           </button>
           <button class="side-item" data-open="sniffModal">
-            <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.4"/><path d="M12 4.4v2.2M12 17.4v2.2M4.4 12h2.2M17.4 12h2.2"/></svg>
+            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.4"/><path d="M12 4.4v2.2M12 17.4v2.2M4.4 12h2.2M17.4 12h2.2"/></svg></i>
             <span>资源嗅探</span><em id="cntSniff">0</em>
           </button>
           <button class="side-item" data-open="trashModal">
-            <svg viewBox="0 0 24 24" class="ico"><path d="M4.6 6.9h14.8"/><path d="M9 6.9V5.3h6v1.6"/><path d="M6.5 6.9l.9 12.1c0 .8.7 1.4 1.5 1.4h6.4c.8 0 1.5-.6 1.5-1.4l.9-12.1"/></svg>
+            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M4.6 6.9h14.8"/><path d="M9 6.9V5.3h6v1.6"/><path d="M6.5 6.9l.9 12.1c0 .8.7 1.4 1.5 1.4h6.4c.8 0 1.5-.6 1.5-1.4l.9-12.1"/></svg></i>
             <span>回收站</span><em id="cntTrash">0</em>
           </button>
         </nav>
       </div>
 
       <div class="side-block">
-        <div class="side-label">格式筛选</div>
+        <div class="side-label">资源分类 <b>+</b></div>
         <div class="kind-list" id="kindList">
-          <button class="kind-item" data-kind="video"><i class="dot video"></i><span>视频</span><em id="cntVideo">0</em></button>
-          <button class="kind-item" data-kind="audio"><i class="dot audio"></i><span>音频</span><em id="cntAudio">0</em></button>
-          <button class="kind-item" data-kind="doc"><i class="dot doc"></i><span>文档与压缩包</span><em id="cntDoc">0</em></button>
+          <button class="kind-item" data-kind="video">
+            <i class="kicon video"><svg viewBox="0 0 24 24"><rect x="3.6" y="6" width="16.8" height="12" rx="3"/><path d="m10.2 9.6 4.4 2.4-4.4 2.4z"/></svg></i>
+            <span>视频与流媒体</span><em id="cntVideo">0</em>
+          </button>
+          <button class="kind-item" data-kind="audio">
+            <i class="kicon audio"><svg viewBox="0 0 24 24"><path d="M4.8 12h1.2M8.8 8.6v6.8M12 6.4v11.2M15.2 8.6v6.8M19 10.4v3.2"/></svg></i>
+            <span>音乐与无损音频</span><em id="cntAudio">0</em>
+          </button>
+          <button class="kind-item" data-kind="doc">
+            <i class="kicon doc"><svg viewBox="0 0 24 24"><path d="M6.6 3.8h7l3.4 3.4v13H6.6z"/><path d="M13.2 3.9v3.5h3.5"/></svg></i>
+            <span>文档与压缩包</span><em id="cntDoc">0</em>
+          </button>
         </div>
       </div>
 
-      <div class="storage-card">
-        <div class="storage-head"><span><svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="6.4" rx="7" ry="2.6"/><path d="M5 6.4v11.2c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6.4"/><path d="M5 12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6"/></svg>本地存储</span><b id="diskPct">--%</b></div>
-        <div class="storage-bar"><i id="diskBar"></i></div>
-        <div class="storage-foot"><span>已用 <b id="diskUsed">--</b></span><span>共 <b id="diskTotal">--</b></span></div>
+      <div class="side-foot">
+        <div class="storage-card">
+          <div class="storage-head"><span><svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="6.4" rx="7" ry="2.6"/><path d="M5 6.4v11.2c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6.4"/><path d="M5 12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6"/></svg>本地存储</span><b id="diskPct">--%</b></div>
+          <div class="storage-bar"><i id="diskBar"></i></div>
+          <div class="storage-foot"><span>已用 <b id="diskUsed">--</b></span><span>共 <b id="diskTotal">--</b></span></div>
+        </div>
+        <button class="pref-row" data-open="setModal">
+          <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M12 3.6v2.4M12 18v2.4M4.8 7.8l2 1.2M17.2 15l2 1.2M4.8 16.2l2-1.2M17.2 9l2-1.2"/></svg>
+          偏好设置
+          <span class="ver">v0.4</span>
+        </button>
       </div>
     </aside>
 
+    <!-- ================= 工作区 ================= -->
     <section class="workspace">
 
-      <!-- 控制台头部 -->
-      <div class="console-head">
-        <div class="ch-left">
+      <div class="page-head">
+        <div class="ph-left">
           <h1>嗅探与极速下载控制台</h1>
           <span class="engine-pill" id="enginePill"><i></i><b>全协议加速引擎激活</b></span>
         </div>
-        <div class="ch-right">
-          <span class="pool">并发线程池: <b id="poolNow">0</b>/<b id="poolMax">16</b></span>
-          <button class="ghost" id="btnClip">
+        <div class="ph-right">
+          <span class="chip">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>
+            并发线程池: <b id="poolNow2">0</b>/<b id="poolMax2">16</b>
+          </span>
+          <button class="chip btn" id="btnClip2">
             <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v4.8l3 1.8"/></svg>剪贴板历史
           </button>
         </div>
       </div>
 
-      <div class="body" id="body">
+      <!-- ============ 投放区 ============ -->
+      <section class="dropcard" id="urlRow">
+        <div class="dz-head">
+          <span class="dz-badge"><svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>松手即投递</span>
+          <span class="dz-tip">可直接拖入任意链接、种子或视频文件，一键探测</span>
+          <span class="dz-right"><i class="live-dot"></i>支持多切片与磁链嗅探</span>
+        </div>
 
-        <!-- 链接输入 -->
-        <div class="url-row" id="urlRow">
+        <div class="url-line">
           <svg viewBox="0 0 24 24" class="url-ico"><circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.2 15.2 20 20"/></svg>
           <input id="urlInput" type="text" spellcheck="false" autocomplete="off"
                  placeholder="粘贴视频 / 网页 / 文件链接，支持 B 站、YouTube、直链、磁力" />
@@ -119,35 +149,44 @@
         <!-- 解析结果 -->
         <section class="analysis hidden" id="analysis">
           <div class="an-head">
-            <div class="an-title"><i class="dot"></i>质量聚合<span class="an-name" id="anName"></span></div>
+            <div class="an-title"><span class="an-badge">嗅探命中</span><b id="anName"></b></div>
             <div class="an-note" id="anNote"></div>
           </div>
           <div class="an-body">
             <div class="q-list" id="qList"></div>
             <button class="start" id="btnStart">
-              <svg viewBox="0 0 24 24" class="ico"><path d="M12 5v14M5 12h14"/></svg>添加并启动
+              <svg viewBox="0 0 24 24" class="ico"><path d="M12 4.6v9.2M8.2 10.6 12 14.4l3.8-3.8"/><path d="M5 18.4h14"/></svg>添加并启动
             </button>
           </div>
         </section>
+      </section>
 
-        <!-- 下载队列 -->
-        <section class="queue">
-          <div class="q-head">
-            <div class="q-title">活动下载队列<span id="qCount">0 个运行中</span></div>
-            <div class="q-tools">
-              <span class="seg-on"><i></i>分段加速: 启用</span>
-              <button class="ghost sm" id="btnPauseAll">
-                <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg>全部暂停
-              </button>
-              <button class="ghost sm" id="btnResumeAll">
-                <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部恢复
-              </button>
-              <button class="ghost sm" id="btnClearDone">
-                <svg viewBox="0 0 24 24" class="ico"><path d="M4.5 16.8h7.6"/><path d="M4.5 12h10.4"/><path d="m15.4 5.4 4.6 4.6"/><path d="m15.2 19.2 4.6-4.6"/></svg>清空已完成
-              </button>
+      <!-- ============ 队列 ============ -->
+      <section class="queue">
+        <div class="qc-head">
+          <div class="qc-left">
+            <h2>活动下载队列 <span class="qc-count" id="qCount">0 个运行中</span></h2>
+            <div class="qtab-group" id="qTabs">
+              <button class="qtab active" data-qview="all">全部 <em id="qtAll">0</em></button>
+              <button class="qtab" data-qview="downloading">下载中 <em id="qtDown">0</em></button>
+              <button class="qtab" data-qview="done">已完成 <em id="qtDone">0</em></button>
             </div>
           </div>
+          <div class="qc-right">
+            <span class="seg-on"><i></i>分片线程 <b id="segCount">8</b></span>
+            <button class="btn-run" id="btnResumeAll">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部开始
+            </button>
+            <button class="ghost" id="btnPauseAll">
+              <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg>全部暂停
+            </button>
+            <button class="icon-btn" id="btnClearDone" title="清空已完成">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>
+            </button>
+          </div>
+        </div>
 
+        <div class="qc-body" id="body">
           <div class="filter-bar hidden" id="filterBar">
             <span class="fb-text" id="fbText"></span>
             <button class="ghost sm" id="btnClearFilter">取消筛选</button>
@@ -161,23 +200,25 @@
             <p class="empty-title">还没有任务</p>
             <p class="empty-sub">在上面粘贴链接，回车或点「一键极速解析」开始</p>
           </div>
-        </section>
-      </div>
+        </div>
+      </section>
+
+      <!-- ================= 状态栏 ================= -->
+      <footer class="statusbar">
+        <div class="st-group">
+          <span class="st-item live"><i class="live-dot"></i>引擎运行中</span>
+          <span class="st-sep"></span>
+          <span class="st-item">全局总下行: <b id="statDown">0 B/s</b></span>
+          <span class="st-sep"></span>
+          <span class="st-item">分片并发: <b id="statThreads">0</b> 线程</span>
+        </div>
+        <div class="st-group">
+          <span class="st-item">目标磁盘: <b id="statDisk">--</b>（<b id="statFree">--</b> 可用）</span>
+          <button class="ghost sm" id="btnChangeDir">更改路径</button>
+        </div>
+      </footer>
     </section>
   </main>
-
-  <!-- ================= 状态栏 ================= -->
-  <footer class="statusbar">
-    <div class="st-group">
-      <span class="st-item"><svg viewBox="0 0 24 24" class="ico"><path d="M12 4.6v14"/><path d="m6.9 13.4 5.1 5.2 5.1-5.2"/></svg>全局总下行: <b id="statDown">0 B/s</b></span>
-      <span class="st-sep"></span>
-      <span class="st-item">分片并发: <b id="statThreads">0</b> 线程</span>
-    </div>
-    <div class="st-group">
-      <span class="st-item">目标磁盘: <b id="statDisk">--</b>（<b id="statFree">--</b> 可用）</span>
-      <button class="ghost sm" id="btnChangeDir">更改路径</button>
-    </div>
-  </footer>
 </div>
 
 <!-- ===== 设置弹窗 ===== -->

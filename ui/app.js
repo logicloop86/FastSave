@@ -205,7 +205,6 @@ function renderCounts() {
   const done = live.filter(t => t.status === 'done').length;
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   set('cntAll', live.length);
-  set('cntDown', down);
   set('cntDone', done);
   set('cntSniff', state.sniff.length);
   set('cntTrash', state.tasks.filter(t => t.status === 'removed').length);
@@ -213,16 +212,24 @@ function renderCounts() {
   set('cntVideo', live.filter(t => groupOf(t) === 'video').length);
   set('cntAudio', live.filter(t => groupOf(t) === 'audio').length);
   set('cntDoc', live.filter(t => groupOf(t) === 'doc').length);
+  set('qtAll', live.length);
+  set('qtDown', down);
+  set('qtDone', done);
 
-  document.querySelectorAll('#sideNav .side-item').forEach(el => {
-    el.classList.toggle('active', !!el.dataset.view && el.dataset.view === state.view);
+  document.querySelectorAll('#qTabs .qtab').forEach(el => {
+    el.classList.toggle('active', el.dataset.qview === (state.view === 'all' ? 'all' : state.view));
   });
+  document.querySelectorAll('#sideNav .side-item').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('#kindList .kind-item').forEach(el => {
     el.classList.toggle('on', state.kinds.has(el.dataset.kind));
   });
+  const open = ['sniffModal', 'trashModal', 'setModal'].find(id => !document.getElementById(id).classList.contains('hidden'));
+  const side = open
+    ? document.querySelector(`#sideNav .side-item[data-open="${open}"]`)
+    : document.querySelector(`#sideNav .side-item[data-view="${state.view === 'done' ? 'done' : 'all'}"]`);
+  if (side) side.classList.add('active');
   document.getElementById('qCount').textContent = `${down} 个运行中`;
 }
-
 function renderTasks() {
   const list = document.getElementById('taskList');
   const empty = document.getElementById('emptyState');
@@ -390,8 +397,11 @@ function renderStats() {
 
   const th = (state.settings && state.settings.threads) || 8;
   const cc = (state.settings && state.settings.concurrency) || 3;
-  document.getElementById('poolNow').textContent = Math.min(activeSegs, th * cc);
-  document.getElementById('poolMax').textContent = th * cc;
+  const poolNow = Math.min(activeSegs, th * cc);
+  ['poolNow', 'poolNow2'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = poolNow; });
+  ['poolMax', 'poolMax2'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = th * cc; });
+  const segc = document.getElementById('segCount');
+  if (segc) segc.textContent = th;
 
   // 侧栏存储卡
   const total = s.totalSpace || 0, used = s.usedSpace || 0;
@@ -480,10 +490,15 @@ async function saveSettings(patch) {
 /* ---------------- 弹窗 ---------------- */
 function syncTabs() {
   const open = ['sniffModal', 'trashModal', 'setModal'].find(id => !document.getElementById(id).classList.contains('hidden'));
-  document.querySelectorAll('#navTabs .tab').forEach(el => el.classList.remove('active'));
-  const active = open === 'sniffModal' ? 'sniff' : open === 'setModal' ? 'settings' : 'queue';
-  const el = document.querySelector(`#navTabs .tab[data-tab="${active}"]`);
-  if (el) el.classList.add('active');
+  const map = { sniffModal: 'sniffModal', trashModal: 'trashModal', setModal: 'setModal' };
+  document.querySelectorAll('#sideNav .side-item').forEach(el => el.classList.remove('active'));
+  if (open) {
+    const el = document.querySelector(`#sideNav .side-item[data-open="${open}"]`);
+    if (el) el.classList.add('active');
+  } else {
+    const el = document.querySelector(`#sideNav .side-item[data-view="${state.view === 'done' ? 'done' : 'all'}"]`);
+    if (el) el.classList.add('active');
+  }
 }
 function openModal(id) {
   document.getElementById(id).classList.remove('hidden');
@@ -526,16 +541,19 @@ function bindEvents() {
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
   if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
 
-  // 顶栏导航
-  document.getElementById('navTabs').addEventListener('click', e => {
-    const b = e.target.closest('.tab');
+  // 顶栏 / 投放区快捷入口
+  const openers = document.querySelectorAll('[data-open]');
+  openers.forEach(b => b.addEventListener('click', () => openModal(b.dataset.open)));
+  const settingsBtns = ['btnSettings', 'btnAvatar'];
+  settingsBtns.forEach(id => { const el = document.getElementById(id); if (el) el.addEventListener('click', () => openModal('setModal')); });
+
+  // 队列视图切换（全部 / 下载中 / 已完成）
+  document.getElementById('qTabs').addEventListener('click', e => {
+    const b = e.target.closest('.qtab');
     if (!b) return;
-    const tab = b.dataset.tab;
-    if (tab === 'queue') { closeAllModals(); state.view = 'all'; renderTasks(); renderCounts(); }
-    if (tab === 'sniff') openModal('sniffModal');
-    if (tab === 'settings') openModal('setModal');
+    state.view = b.dataset.qview;
+    renderTasks(); renderCounts();
   });
-  document.getElementById('btnAvatar').addEventListener('click', () => openModal('setModal'));
   document.getElementById('btnNewTask').addEventListener('click', () => {
     const q = document.getElementById('globalSearch').value.trim();
     if (/^(https?:\/\/|magnet:)/.test(q)) { document.getElementById('urlInput').value = q; document.getElementById('globalSearch').value = ''; state.query = ''; renderTasks(); }
@@ -625,10 +643,20 @@ function bindEvents() {
   document.getElementById('btnClearDone').addEventListener('click', () => inv('clear_completed').then(refresh).catch(() => { }));
 
   // 剪贴板历史
-  document.getElementById('btnClip').addEventListener('click', () => {
+  const toggleClip = (btn) => {
     renderClipPop();
-    document.getElementById('clipPop').classList.toggle('hidden');
-  });
+    const pop = document.getElementById('clipPop');
+    const willOpen = pop.classList.contains('hidden');
+    if (willOpen) {
+      const r = btn.getBoundingClientRect();
+      pop.style.top = Math.round(r.bottom + 8) + 'px';
+      pop.style.right = Math.round(window.innerWidth - r.right) + 'px';
+    }
+    pop.classList.toggle('hidden', !willOpen);
+  };
+  document.getElementById('btnClip').addEventListener('click', e => toggleClip(e.currentTarget));
+  const clip2 = document.getElementById('btnClip2');
+  if (clip2) clip2.addEventListener('click', e => toggleClip(e.currentTarget));
   document.getElementById('btnClipClear').addEventListener('click', () => { localStorage.removeItem(CLIP_KEY); renderClipPop(); });
   document.getElementById('clipList').addEventListener('click', e => {
     const b = e.target.closest('[data-clip]');
