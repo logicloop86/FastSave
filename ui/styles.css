@@ -624,6 +624,48 @@ body.win .topbar { padding-left: 16px; }
 .mini-empty p { font-size: 11.5px; color: #7f8da0; line-height: 1.65; max-width: 340px; }
 .mini-empty .ghost { margin-top: 7px; }
 
+/* ===== 应用内目录选择 ===== */
+.dir-card { width: 460px; }
+.dir-nav { display: flex; align-items: center; gap: 8px; }
+.dir-crumbs {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 1px;
+  overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+}
+.dir-crumbs::-webkit-scrollbar { display: none; }
+.crumb {
+  padding: 3px 6px; border-radius: 5px; font-size: 11.5px; color: #2f6f9d;
+  max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.crumb:hover { background: #eff6fd; }
+.crumb-sep { color: #b6c2d1; font-size: 11px; }
+.dir-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.dir-chip {
+  height: 25px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid #e6edf5; border-radius: 7px; background: #fbfdff;
+  font-size: 11.5px; color: #4a5768; white-space: nowrap;
+}
+.dir-chip:hover { background: #f2f8fe; border-color: #cfe2f3; color: #2f6f9d; }
+.dir-chip .ico, .dir-row .ico { width: 14px; height: 14px; stroke: #7fa6c6; }
+.dir-list {
+  display: flex; flex-direction: column; gap: 1px;
+  max-height: 236px; min-height: 128px; overflow-y: auto;
+  padding: 4px; border: 1px solid #eaf0f7; border-radius: 8px; background: #fdfefe;
+}
+.dir-row {
+  display: flex; align-items: center; gap: 8px; height: 31px; padding: 0 8px;
+  border-radius: 6px; font-size: 12px; color: #26374a; cursor: pointer;
+}
+.dir-row:hover { background: #f0f7fe; }
+.dir-row:active { background: #e6f2fc; }
+.dir-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-path {
+  flex: 1; min-width: 0; font-size: 11px; color: #7f8da0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dir-acts { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.dir-list .mini-empty.slim { padding: 24px 0; }
+.dir-list .mini-empty.slim p { max-width: 320px; }
+
 /* 剪贴板浮层 */
 .pop {
   position: fixed; z-index: 90;

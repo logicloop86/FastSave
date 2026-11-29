@@ -1913,6 +1913,97 @@ fn pick_dir(state: State<'_, Arc<Engine>>) -> Result<String, String> {
     platform::pick_dir(&state.download_dir())
 }
 
+/* ---------- 应用内目录浏览（替代系统自带的超大文件夹对话框） ---------- */
+
+#[derive(serde::Serialize)]
+struct DirEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(serde::Serialize)]
+struct DirListing {
+    path: String,
+    parent: Option<String>,
+    dirs: Vec<DirEntry>,
+    roots: Vec<DirEntry>,
+    shortcuts: Vec<DirEntry>,
+}
+
+fn dir_roots() -> Vec<DirEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        let mask = unsafe { GetLogicalDrives() };
+        let mut out = Vec::new();
+        for i in 0..26u32 {
+            if mask & (1 << i) != 0 {
+                let letter = (b'A' + i as u8) as char;
+                out.push(DirEntry {
+                    name: format!("{} 盘", letter),
+                    path: format!("{}:\\", letter),
+                });
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![DirEntry { name: "根目录".into(), path: "/".into() }]
+    }
+}
+
+fn dir_shortcuts() -> Vec<DirEntry> {
+    let home = home_dir();
+    let mut out = Vec::new();
+    for (label, sub) in [("下载", "Downloads"), ("桌面", "Desktop"), ("文档", "Documents")] {
+        let p = std::path::PathBuf::from(&home).join(sub);
+        if p.is_dir() {
+            out.push(DirEntry { name: label.into(), path: p.to_string_lossy().to_string() });
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn list_dirs(state: State<'_, Arc<Engine>>, path: Option<String>) -> Result<DirListing, String> {
+    let fallback = state.download_dir();
+    let mut target = std::path::PathBuf::from(
+        path.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| fallback.clone()),
+    );
+    if !target.is_dir() {
+        target = std::path::PathBuf::from(&fallback);
+    }
+    browse_dir(target)
+}
+
+fn browse_dir(target: std::path::PathBuf) -> Result<DirListing, String> {
+    let mut dirs = Vec::new();
+    let rd = std::fs::read_dir(&target).map_err(|_| "无法读取该目录".to_string())?;
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with('$') {
+            continue;
+        }
+        dirs.push(DirEntry { name, path: e.path().to_string_lossy().to_string() });
+    }
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    Ok(DirListing {
+        path: target.to_string_lossy().to_string(),
+        parent: target.parent().map(|p| p.to_string_lossy().to_string()),
+        dirs,
+        roots: dir_roots(),
+        shortcuts: dir_shortcuts(),
+    })
+}
+
 #[tauri::command]
 fn clipboard_text() -> Result<String, String> {
     platform::clipboard_text()
@@ -2342,6 +2433,7 @@ pub fn run() {
             add_task,
             analyze_url,
             pick_dir,
+            list_dirs,
             clipboard_text,
             list_tasks,
             pause_task,
@@ -2379,6 +2471,31 @@ pub fn run() {
 }
 
 
+
+/* ============================ 目录浏览回归测试 ============================ */
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    #[test]
+    fn browse_home_lists_folders() {
+        let home = std::path::PathBuf::from(home_dir());
+        let l = browse_dir(home.clone()).expect("home should be readable");
+        assert_eq!(l.path, home.to_string_lossy());
+        assert!(l.dirs.len() > 0, "home 下应有文件夹");
+        assert!(l.shortcuts.iter().any(|s| s.name == "下载"), "应能识别下载目录");
+        let first = l.dirs.first().unwrap();
+        assert!(first.path.ends_with(&first.name));
+    }
+
+    #[test]
+    fn browse_drive_root_has_no_parent() {
+        #[cfg(target_os = "windows")]
+        assert!(browse_dir(std::path::PathBuf::from("C:\\")).unwrap().parent.is_none());
+        #[cfg(not(target_os = "windows"))]
+        assert!(browse_dir(std::path::PathBuf::from("/")).unwrap().parent.is_none());
+    }
+}
 
 /* ============================ 断点续传回归测试 ============================ */
 #[cfg(test)]

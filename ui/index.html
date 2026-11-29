@@ -232,6 +232,26 @@
   </div>
 </div>
 
+<!-- ===== 选择下载目录 ===== -->
+<div class="modal hidden" id="dirModal">
+  <div class="modal-card dir-card">
+    <div class="modal-head"><h3>选择下载目录</h3><button class="modal-x" data-close="dirModal"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg></button></div>
+    <div class="dir-nav">
+      <button class="ghost sm" id="btnDirUp">上一级</button>
+      <div class="dir-crumbs" id="dirCrumbs"></div>
+    </div>
+    <div class="dir-chips" id="dirChips"></div>
+    <div class="dir-list" id="dirList"></div>
+    <div class="modal-foot">
+      <span class="dir-path mono" id="dirPath">--</span>
+      <div class="dir-acts">
+        <button class="ghost sm" data-close="dirModal">取消</button>
+        <button class="btn-primary" id="btnDirPick">选择此目录</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===== 剪贴板历史 ===== -->
 <div class="pop hidden" id="clipPop">
   <div class="pop-head"><span>剪贴板历史</span><button class="modal-x sm" id="btnClipClear" title="清空">清空</button></div>

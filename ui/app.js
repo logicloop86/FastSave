@@ -723,6 +723,23 @@ function bindEvents() {
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
 
+  // 目录选择器
+  document.getElementById('dirModal').addEventListener('click', e => {
+    const b = e.target.closest('[data-dir]');
+    if (b) loadDir(b.dataset.dir);
+  });
+  document.getElementById('btnDirUp').addEventListener('click', () => {
+    const d = state.dirBrowse;
+    if (d && d.parent) loadDir(d.parent);
+  });
+  document.getElementById('btnDirPick').addEventListener('click', async () => {
+    const d = state.dirBrowse;
+    if (!d) return;
+    await saveSettings({ dir: d.path });
+    closeAllModals();
+    toast('下载目录已切换到 ' + shortPath(d.path));
+  });
+
   // 回收站 / 嗅探
   document.getElementById('trashList').addEventListener('click', async e => {
     const b = e.target.closest('[data-act]'); if (!b) return;
@@ -755,13 +772,76 @@ function bindEvents() {
   });
 }
 
-async function changeDir() {
+/* ---------------- 应用内目录选择（替代系统超大文件夹对话框） ---------------- */
+const FOLDER_ICO = '<svg viewBox="0 0 24 24" class="ico"><path d="M3.8 7.6h5.2l1.8 2.2h9.4v8.6H3.8z"/></svg>';
+
+function pathCrumbs(p) {
+  const raw = String(p || '');
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  const out = [];
+  if (raw.startsWith('/')) {
+    out.push({ label: '/', path: '/' });
+    let acc = '';
+    parts.forEach(s => { acc += '/' + s; out.push({ label: s, path: acc }); });
+    return out;
+  }
+  let acc = '';
+  parts.forEach((s, i) => {
+    if (i === 0) { acc = s + '\\'; }
+    else { acc = acc.replace(/\\$/, '') + '\\' + s; }
+    out.push({ label: s, path: acc });
+  });
+  return out;
+}
+
+function renderDirBrowse() {
+  const d = state.dirBrowse;
+  if (!d) return;
+  document.getElementById('dirCrumbs').innerHTML = pathCrumbs(d.path)
+    .map(c => `<button class="crumb" data-dir="${esc(c.path)}">${esc(c.label)}</button>`)
+    .join('<span class="crumb-sep">›</span>');
+  const chips = [...(d.shortcuts || []), ...(d.roots || [])];
+  document.getElementById('dirChips').innerHTML = chips
+    .map(c => `<button class="dir-chip" data-dir="${esc(c.path)}">${FOLDER_ICO}${esc(c.name)}</button>`)
+    .join('');
+  const list = document.getElementById('dirList');
+  list.innerHTML = (d.dirs && d.dirs.length)
+    ? d.dirs.map(x => `<div class="dir-row" data-dir="${esc(x.path)}">${FOLDER_ICO}<span>${esc(x.name)}</span></div>`).join('')
+    : `<div class="mini-empty slim"><b>这里没有子文件夹</b><p>可以直接点右下角「选择此目录」，或点上方任意一级返回。</p></div>`;
+  const pEl = document.getElementById('dirPath');
+  pEl.textContent = d.path;
+  pEl.title = d.path;
+  const up = document.getElementById('btnDirUp');
+  up.disabled = !d.parent;
+  up.style.opacity = d.parent ? '1' : '.45';
+}
+
+async function loadDir(p) {
   try {
-    const d = await inv('pick_dir');
-    if (!d) return;
-    await saveSettings({ dir: d });
-    toast('下载目录已切换到 ' + shortPath(d));
-  } catch (e) { if (String(e).indexOf('取消') < 0) toast(String(e.message || e)); }
+    if (!TAURI) {
+      state.dirBrowse = {
+        path: p || 'D:\\downloads',
+        parent: 'D:\\',
+        dirs: [{ name: '电影', path: 'D:\\downloads\\电影' }, { name: '剧集', path: 'D:\\downloads\\剧集' },
+               { name: '软件安装包', path: 'D:\\downloads\\软件安装包' }, { name: '临时', path: 'D:\\downloads\\临时' }],
+        roots: [{ name: 'C 盘', path: 'C:\\' }, { name: 'D 盘', path: 'D:\\' }],
+        shortcuts: [{ name: '下载', path: 'D:\\downloads' }, { name: '桌面', path: 'C:\\Users\\admin\\Desktop' }],
+      };
+    } else {
+      state.dirBrowse = await inv('list_dirs', { path: p || null });
+    }
+    renderDirBrowse();
+  } catch (e) { toast('无法读取该目录'); }
+}
+
+async function openDirModal() {
+  openModal('dirModal');
+  const start = (state.settings && state.settings.dir) || (state.stats && state.stats.dir) || null;
+  await loadDir(start);
+}
+
+async function changeDir() {
+  await openDirModal();
 }
 
 /* ---------------- 启动 ---------------- */
