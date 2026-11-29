@@ -943,3 +943,29 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 /* 弹窗宽度用视口计算，避免 grid 列宽被内容撑开导致窄窗口下溢出 */
 .modal { grid-template-columns: minmax(0, 1fr); }
 .set-card { width: min(620px, calc(100vw - 40px)); }
+
+
+/* ===== 分析面板自适应：任何宽度都不横向溢出 ===== */
+.qc-body { overflow-x: hidden; }
+.analysis { overflow: hidden; }
+.an-title { flex: 1 1 auto; min-width: 0; }
+.an-title b {
+  flex: 1 1 auto; min-width: 0; white-space: normal;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; line-height: 1.35;
+}
+.an-body { flex-wrap: wrap; }
+.an-body .start { flex: 1 1 100%; }
+.q-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; align-content: start; }
+.q-card { flex: initial; }
+
+/* ===== 小窗口（逻辑宽 <= 840）===== */
+@media (max-width: 840px) {
+  .qc-body { padding: 8px 10px 10px; }
+  .page-head, .ph-left, .ph-right { flex-wrap: wrap; row-gap: 8px; }
+  .engine-pill, .engine-pill b { white-space: nowrap; }
+  .url-row { flex-wrap: wrap; row-gap: 8px; }
+  .an-note { margin-left: 0; }
+  .t-actions { gap: 4px; }
+  .t-actions .icon-btn { width: 30px; height: 30px; }
+}

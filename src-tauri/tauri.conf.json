@@ -14,8 +14,8 @@
         "title": "FastSave",
         "width": 900,
         "height": 600,
-        "minWidth": 860,
-        "minHeight": 540,
+        "minWidth": 720,
+        "minHeight": 460,
         "center": true,
         "resizable": true,
         "decorations": true,
@@ -37,3 +37,4 @@
     ]
   }
 }
+

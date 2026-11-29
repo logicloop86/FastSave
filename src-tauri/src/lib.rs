@@ -2668,12 +2668,16 @@ pub fn run() {
                     let sf = mon.scale_factor();
                     let mw = mon.size().width as f64 / sf;
                     let mh = mon.size().height as f64 / sf;
-                    let w = dw.min(mw * 0.96).max(860.0);
-                    let h = dh.min(mh * 0.92).max(540.0);
+                    // 有些机器上屏幕的逻辑尺寸比"设计最小尺寸"还小（1536×960 屏 + 200% 缩放
+                    // 只有 768×480 逻辑），这时必须以屏幕为先，否则窗口必然有一部分在屏外，
+                    // 内容也会被裁掉。宁可把窗口压小，也不能超出屏幕。
+                    let min_w = 720.0_f64.min(mw * 0.94);
+                    let min_h = 460.0_f64.min(mh * 0.88);
+                    let w = dw.min(mw * 0.94).max(min_w);
+                    let h = dh.min(mh * 0.88).max(min_h);
                     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
                     let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
-                        860.0_f64.min(mw * 0.9),
-                        540.0_f64.min(mh * 0.85),
+                        min_w, min_h,
                     ))));
                     let _ = win.center();
                 }
@@ -3115,6 +3119,7 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
 
 
 
