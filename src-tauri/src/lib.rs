@@ -326,8 +326,8 @@ async fn rpc(engine: &Engine, method: &str, params: Value) -> Result<Value, Stri
 }
 
 async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>, pause: bool) -> Result<String, String> {
-    // 每个任务按当前「线程」设置切片，4 线程就是 4 个分片
-    let threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
+    // 每个任务按当前「连接数」设置切片，8 连接就是 8 个分片
+    let threads = conn_count(engine.settings.lock().unwrap().threads);
     let mut opts = json!({
         "dir": dir,
         "split": threads.to_string(),
@@ -450,14 +450,20 @@ fn percent_decode(s: &str) -> Result<String, ()> {
     if out.is_empty() { Err(()) } else { Ok(out) }
 }
 
+/// 一条文件真正并发的连接数：最少 2 条（设置里填 1 也不再用单连接慢慢爬），上限 16 条
+fn conn_count(threads: u32) -> u32 {
+    threads.clamp(2, 16)
+}
+
 fn slice_count(len: u64, threads: u32) -> u32 {
     if len < 1024 * 1024 {
         return 1;
     }
-    // 分片数 = 线程数的两倍（每片至少 2MB）：片比连接多，谁先下完谁领下一片，
-    // 慢连接不会把整条尾巴拖住，进度也就不会八条齐步走
-    let by_size = (len / (2 * 1024 * 1024)).max(2) as u32;
-    (threads.clamp(1, 16) * 2).clamp(2, 64).min(by_size)
+    // 片数 = 连接数，1:1：每条连接从头到尾负责自己那一段，八条同起同落。
+    // 片比连接多（超订）虽然抗拖尾，但视觉上会分成"前八片先跑、后八片排队"两波，
+    // 用户要的是"一起动"，所以这里回到严格一一对应，代价是最慢那条连接会拖住自己那一段。
+    let by_size = (len / (1024 * 1024)).max(1) as u32; // 每片至少 1MB
+    conn_count(threads).min(by_size).max(1)
 }
 
 #[derive(Default)]
@@ -787,7 +793,7 @@ async fn chunk_worker(
 
 async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
     let sem = engine.permits.lock().unwrap().clone();
-    let def_threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
+    let def_threads = conn_count(engine.settings.lock().unwrap().threads);
     let (url, dir, name, total, kind, threads) = {
         let tasks = engine.tasks.lock().unwrap();
         match tasks.iter().find(|t| t.id == id) {
@@ -797,7 +803,7 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
                 t.name.clone(),
                 t.total,
                 t.kind.clone(),
-                if t.threads > 0 { t.threads.min(16) } else { def_threads },
+                if t.threads > 0 { conn_count(t.threads) } else { def_threads },
             ),
             None => {
                 ctl.running.store(false, Ordering::SeqCst);
@@ -985,7 +991,7 @@ fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
     let port = engine.port;
     let concurrency = engine.settings.lock().unwrap().concurrency;
     let limit = engine.settings.lock().unwrap().limit;
-    let threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
+    let threads = conn_count(engine.settings.lock().unwrap().threads);
     let mut cmd = Command::new(&exe);
     cmd.args([
         "--enable-rpc",
@@ -1085,6 +1091,10 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
     .stdout(Stdio::piped())
     // stderr 不能丢：失败时只有 "yt-dlp 退出异常" 用户根本不知道为什么
     .stderr(Stdio::piped());
+    // 网页视频（HLS/DASH）的分片并发：yt-dlp 默认一片一片顺序拉，这就是"网页视频
+    // 只能单线程"的根源。按连接数并发拉片段，几秒的分片就能同时收到好几条。
+    let frag = conn_count(engine.settings.lock().unwrap().threads);
+    cmd.arg("--concurrent-fragments").arg(frag.to_string());
     if let Some(f) = sel.as_deref() {
         if !f.trim().is_empty() {
             // 清晰度只选了视频轨，音频让 yt-dlp 自动配最好的，避免下出无声视频
@@ -1592,7 +1602,7 @@ async fn add_task_impl(
             task.gid = Some(gid.clone());
             task.id = gid;
         } else {
-            let threads = engine.settings.lock().unwrap().threads;
+            let threads = conn_count(engine.settings.lock().unwrap().threads);
             let mut segs: Vec<Segment> = Vec::new();
             let mut total_len = 0u64;
             if let Some(p) = probe(url).await {
@@ -1626,7 +1636,7 @@ async fn add_task_impl(
             }
             if !segs.is_empty() {
                 task.segments = segs;
-                task.threads = threads.clamp(1, 16);
+                task.threads = threads.min(slice_count(total_len, threads)).max(1);
                 task.total = total_len;
                 task.source = "fast".into();
             } else {
@@ -2387,7 +2397,8 @@ async fn set_settings(
             s.limit = l;
         }
         if let Some(t) = threads {
-            s.threads = t.clamp(1, 16);
+            // 最少 2 条连接：设置里填 1 也按 2 条并发，单连接太容易被服务端限速卡住
+            s.threads = conn_count(t);
         }
         if let Some(v) = close_to_tray {
             s.close_to_tray = v;
@@ -2868,7 +2879,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     .and_then(|v| {
                         let page = v.get("pageUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
                         let src = v.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        if !page.is_empty() { Some(page) } else if !src.is_empty() { Some(src) } else { None }
+                        // 扩展抓到的真实媒体地址优先：页面地址只能靠 yt-dlp 猜，而 B 站/微博/新闻站
+                        // 这类页面十有八九解析不出来，之前就是这么"点了下载却什么都没下"
+                        if src.starts_with("http") { Some(src) } else if !page.is_empty() { Some(page) } else { None }
                     });
                 match link {
                     Some(u) => {

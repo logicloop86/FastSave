@@ -278,8 +278,8 @@
             <div class="r"><input class="num" id="setConcurrency" type="number" min="1" max="8" /></div>
           </div>
           <div class="set-row">
-            <div class="lab"><b>每任务分片数</b><span class="hint">单个文件切几段并行拉，越高越快，也越费源站</span></div>
-            <div class="r"><input class="num" id="setThreads" type="number" min="1" max="16" /></div>
+            <div class="lab"><b>每任务连接数</b><span class="hint">一个文件同时开几条连接，也等于切几段；最少 2 条，越高越快也越费源站</span></div>
+            <div class="r"><input class="num" id="setThreads" type="number" min="2" max="16" /></div>
           </div>
           <div class="set-row">
             <div class="lab"><b>全局限速</b><span class="hint">MB/s，填 0 就是不限速</span></div>

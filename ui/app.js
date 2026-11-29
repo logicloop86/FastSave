@@ -138,12 +138,13 @@ function segsOf(t) {
 
 function protoLine(t) {
   const n = Math.max(1, (t.segments || []).length);
-  const th = Math.max(1, t.threads || n);
+  // yt-dlp 任务没有分片记录，并发数只能取自设置；普通任务按自己切了几段算
+  const th = Math.max(2, t.threads || (state.settings && state.settings.threads) || n);
   const host = hostOf(t.url);
   const head = host ? `源: ${host} · ` : '';
-  if (t.source === 'ytdlp') return head + '分配协议: yt-dlp 解析 · 音画合并后落盘';
+  if (t.source === 'ytdlp') return head + `分配协议: yt-dlp 分片并发 · ${th} 路同时拉片 · 音画合并后落盘`;
   if (t.source === 'aria') return head + (/^magnet:/.test(t.url) ? '分配协议: aria2 · BT 分块' : `分配协议: aria2 · ${th} 连接并发`);
-  return head + (th > 1 ? `分配协议: HTTP Range 直连 · ${th} 连接并发` : '分配协议: HTTP 直连 · 单线程写入');
+  return head + (th > 1 ? `分配协议: HTTP Range 直连 · ${th} 连接并发` : '分配协议: HTTP 直连 · 单连接写入');
 }
 
 function pillsHTML(t) {
@@ -209,8 +210,8 @@ function cabHTML(t) {
       : paused
         ? `已暂停 · 断点已保存`
         : multi
-          ? `${Math.max(1, t.threads || n)} 连接 · ${n} 片 · 每片 ≈ ${block || '…'}`
-          : `单线程直写`;
+          ? `${n} 段并行 · 每段 ≈ ${block || '…'}`
+          : `单连接直写`;
 
   return `
     <div class="cab">
@@ -360,8 +361,8 @@ function patchTaskNode(node, t) {
         : t.status === 'paused'
           ? '已暂停 · 断点已保存'
           : multi
-            ? `${Math.max(1, t.threads || segs.length)} 连接 · ${segs.length} 片 · 每片 ≈ ${block || '…'}`
-            : '单线程直写';
+            ? `${segs.length} 段并行 · 每段 ≈ ${block || '…'}`
+            : '单连接直写';
     if (calEl.textContent !== txt) calEl.textContent = txt;
   }
   return node;

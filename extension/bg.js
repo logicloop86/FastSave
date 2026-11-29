@@ -9,35 +9,52 @@ async function save(map) {
   await chrome.storage.session.set({ [KEY]: map });
 }
 
-const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|m4v|m4a|mp3|flv|ts)(\?|$)/i;
+// 扩展名只是线索：大量站点的视频地址没有后缀（/video?id=xxx、videoplayback?...），
+// 真正靠谱的是响应头的 content-type，所以两套规则都要认
+const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|m4v|m4a|mp3|flac|aac|flv|mkv|mov)(\?|$|#)/i;
+const FRAG_RE = /\.(ts|m4s)(\?|$|#)/i;
 
-function score(url, size) {
-  if (/\.(m3u8|mpd)(\?|$)/i.test(url)) return 100000 + (size || 0) / 1e9;
-  if (/\.(mp4|webm|m4v)(\?|$)/i.test(url)) return 1000 + (size || 0) / 1e9;
-  if (/\.(m4a|mp3|flv|ts)(\?|$)/i.test(url)) return 10 + (size || 0) / 1e9;
+function isMediaType(ct) {
+  if (!ct) return false;
+  const t = ct.toLowerCase();
+  return t.startsWith('video/') || t.startsWith('audio/') ||
+    t.includes('mpegurl') || t.includes('dash+xml');
+}
+
+function score(url, size, ct) {
+  if (/\.(m3u8|mpd)(\?|$|#)/i.test(url) || /mpegurl|dash\+xml/i.test(ct || '')) return 100000 + (size || 0) / 1e9;
+  if (/\.(mp4|webm|m4v|mkv|mov)(\?|$|#)/i.test(url) || /^video\//i.test(ct || '')) return 1000 + (size || 0) / 1e9;
+  if (/^audio\//i.test(ct || '') || /\.(m4a|mp3|flac|aac)(\?|$|#)/i.test(url)) return 10 + (size || 0) / 1e9;
   return 1;
 }
 
 chrome.webRequest.onResponseStarted.addListener(async (d) => {
   try {
-    if (d.tabId < 0 || !MEDIA_RE.test(d.url)) return;
+    if (d.tabId < 0) return;
+    // ts / m4s 是 HLS、DASH 的切片，记下来只会让用户下一堆碎片，直接不记
+    if (FRAG_RE.test(d.url)) return;
     let size = 0;
+    let ct = '';
     for (const h of d.responseHeaders || []) {
-      if (h.name.toLowerCase() === 'content-length') size = parseInt(h.value, 10) || 0;
+      const name = h.name.toLowerCase();
+      if (name === 'content-length') size = parseInt(h.value, 10) || 0;
+      if (name === 'content-type') ct = h.value || '';
     }
+    if (!MEDIA_RE.test(d.url) && !isMediaType(ct) && d.type !== 'media') return;
     const map = await load();
     const list = map[d.tabId] || [];
-    list.push({ url: d.url, size, ts: Date.now() });
-    map[d.tabId] = list.slice(-40);
+    if (list.some(x => x.url === d.url)) return; // 同一地址只留一条，别让轮询请求把列表挤爆
+    list.push({ url: d.url, size, ct, ts: Date.now() });
+    map[d.tabId] = list.slice(-30);
     await save(map);
   } catch (e) {}
-}, { urls: ['<all_urls>'] }, ['responseHeaders']);
+}, { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame'] }, ['responseHeaders']);
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'get-media') {
     const tabId = sender.tab ? sender.tab.id : -1;
     load().then(map => {
-      const list = (map[tabId] || []).slice().sort((a, b) => score(b.url, b.size) - score(a.url, a.size));
+      const list = (map[tabId] || []).slice().sort((a, b) => score(b.url, b.size, b.ct) - score(a.url, a.size, a.ct));
       sendResponse({ list });
     });
     return true;
