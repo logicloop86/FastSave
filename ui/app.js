@@ -199,7 +199,7 @@ function cabHTML(t) {
     const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
     const hi = inner >= 84;
     const tip = Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72));
-    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${hi ? ' hi' : ''}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i><b>${Math.round(inner)}%</b></span>`;
+    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${hi ? ' hi' : ''}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i></span>`;
   }).join('');
 
   const footMid = done
@@ -337,9 +337,6 @@ function patchTaskNode(node, t) {
     if (cell.style.getPropertyValue('--left') !== left) cell.style.setProperty('--left', left);
     const tip = String(Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72)));
     if (cell.style.getPropertyValue('--tip') !== tip) cell.style.setProperty('--tip', tip);
-    const lab = cell.querySelector('b');
-    const txt = Math.round(inner) + '%';
-    if (lab && lab.textContent !== txt) lab.textContent = txt;
   };
   if (multi) {
     if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
