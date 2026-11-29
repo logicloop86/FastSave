@@ -2012,6 +2012,23 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
+            // 高 DPI 小屏适配：窗口按逻辑像素创建，200% 缩放下 1200x780 会被屏幕裁掉，
+            // 这里按显示器可用区域收敛尺寸与最小尺寸，保证整套布局完整可见。
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(Some(mon)) = win.current_monitor() {
+                    let sf = mon.scale_factor();
+                    let mw = mon.size().width as f64 / sf;
+                    let mh = mon.size().height as f64 / sf;
+                    let w = 1200.0_f64.min(mw * 0.96);
+                    let h = 780.0_f64.min(mh * 0.92);
+                    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+                    let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+                        1040.0_f64.min(mw * 0.9),
+                        680.0_f64.min(mh * 0.85),
+                    ))));
+                    let _ = win.center();
+                }
+            }
             let aria = ensure_aria(&handle);
             let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
             fs::create_dir_all(&data_dir).ok();
