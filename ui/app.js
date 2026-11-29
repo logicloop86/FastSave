@@ -193,6 +193,13 @@ function cabHTML(t) {
   const paused = t.status === 'paused';
   const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
 
+  // 分段条只做视觉：无编号、无文字，靠颜色和扫光表达"多线程同时在动"
+  const cells = (multi ? segs : [{ idx: 0, done: t.done || 0, total: total, status: '' }]).map((sg, i) => {
+    const st = stripState(sg, t);
+    const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
+    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}" style="--k:${sg.idx != null ? sg.idx : i}"><i style="width:${inner.toFixed(2)}%"></i></span>`;
+  }).join('');
+
   const footMid = done
     ? `物理文件完整度 100% · 无重写`
     : err
@@ -211,12 +218,24 @@ function cabHTML(t) {
         <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${totalPctLabel(p)}</span>
       </div>
       <div class="cab-bar"><i style="width:${p.toFixed(2)}%"></i></div>
+      <div class="cab-cells" style="--n:${n}">${cells}</div>
       <div class="cab-foot">
         <span>0.00 MB <em>(起点)</em></span>
         <span class="cab-cal">${footMid}</span>
         <span>${bytes(total)} <em>(EOF)</em></span>
       </div>
     </div>`;
+}
+
+/* 分段条块的状态：已落盘 / 下载中 / 已挂起 / 待写入 / 出错 */
+function stripState(sg, t) {
+  if (t.status === 'done') return 'ok';
+  const full = sg.total && (sg.done || 0) >= sg.total;
+  if (sg.status === 'done' || full) return 'ok';
+  if (sg.status === 'error' || t.status === 'error') return 'err';
+  if (t.status === 'paused') return 'hold';
+  if ((sg.status === 'active' || !sg.status) && t.status === 'active') return 'run';
+  return 'wait';
 }
 
 /** 决定整张卡必须重造的结构字段；进度、速度这类高频字段不算，留给原地更新 */
@@ -308,6 +327,28 @@ function patchTaskNode(node, t) {
 
   const segs = segsOf(t);
   const multi = segs.length > 1;
+  const cells = node.querySelectorAll('.cab-cells .cell');
+  if (multi) {
+    if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
+    segs.forEach((sg, i) => {
+      const st = stripState(sg, t);
+      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
+      const cell = cells[i];
+      const cls = `cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}`;
+      if (cell.className !== cls) cell.className = cls;
+      const seg = cell.querySelector('i');
+      const w = inner.toFixed(2) + '%';
+      if (seg && seg.style.width !== w) seg.style.width = w;
+    });
+  } else if (cells[0]) {
+    const st = stripState({ done: t.done, total: t.total, status: '' }, t);
+    const cls = `cell ${st}${st === 'run' && p < 45 ? ' dim' : ''}`;
+    if (cells[0].className !== cls) cells[0].className = cls;
+    const seg = cells[0].querySelector('i');
+    const w = p.toFixed(2) + '%';
+    if (seg && seg.style.width !== w) seg.style.width = w;
+  }
+
   const calEl = node.querySelector('.cab-cal');
   if (calEl) {
     const total = t.total || 0;

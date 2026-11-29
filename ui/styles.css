@@ -1149,6 +1149,54 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   transition: width .3s ease;
 }
 
+/* 分段视觉条：只有颜色和动画，不放任何文字（编号/百分比会把它变成表盘） */
+.cab-cells {
+  display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr));
+  gap: 3px; margin: 0 0 1px;
+}
+.cell {
+  position: relative; height: 15px; border-radius: 4px;
+  background: #eaf0f7; overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(20, 60, 110, .05);
+  transition: background .25s ease;
+}
+.cell i {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 0;
+  background: linear-gradient(180deg, #4b96e6, #1c66c2);
+  transition: width .2s linear;
+}
+/* 下载中的块：斜向高光循环扫过，每块错开节奏，形成"多线程在跑"的流动感 */
+.cell.run i::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 26%, rgba(255, 255, 255, .5) 50%, transparent 74%);
+  transform: translateX(-100%);
+  animation: cabSweep 1.45s linear infinite;
+  animation-delay: calc(var(--k, 0) * 85ms);
+}
+/* 推进面：填充右缘一道亮边，让人看到"进度针"在往前走 */
+.cell.run i { box-shadow: 2px 0 7px rgba(62, 142, 226, .55), inset -1px 0 0 rgba(255, 255, 255, .75); }
+.cell.run.dim i { background: linear-gradient(180deg, #5fa5ec, #2a72c9); }
+/* 还没轮到的块也不死：极淡的呼吸，表示引擎在推数据但这一片还在等 */
+.cell.wait::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 40%, rgba(120, 160, 205, .18) 50%, transparent 60%);
+  transform: translateX(-100%);
+  animation: cabSweep 2.6s linear infinite;
+  animation-delay: calc(var(--k, 0) * 120ms);
+}
+@keyframes cabSweep { to { transform: translateX(100%); } }
+
+.cell.ok { background: transparent; }
+.cell.ok i {
+  width: 100% !important;
+  background: linear-gradient(180deg, #1ba06e, #0d7a4f);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28);
+}
+.cell.hold { background: #fbf1de; }
+.cell.hold i { background: linear-gradient(180deg, #f2c569, #dfa032); }
+.cell.err { background: #fbe6e3; }
+.cell.err i { background: linear-gradient(180deg, #eb837a, #cf4a40); }
+
 .cab-foot {
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; margin-top: 6px;
