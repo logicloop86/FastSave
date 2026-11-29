@@ -231,6 +231,34 @@ function renderCounts() {
   });
   syncTabs();
   document.getElementById('qCount').textContent = `${down} 个运行中`;
+  syncActions(live);
+}
+
+/* 按钮可用性：没内容可作用时退成“不可用”，并在 tooltip 里说明原因 */
+function syncActions(live) {
+  const list = live || liveTasks();
+  const canStart = list.some(t => ['paused', 'error'].includes(t.status));
+  const canPause = list.some(t => t.status === 'active');
+  const canClear = list.some(t => t.status === 'done');
+  const input = document.getElementById('urlInput');
+  const canParse = !!(input && input.value.trim());
+  const setDis = (id, dis, tip) => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.disabled = dis;
+    if (tip) b.title = tip;
+    b.setAttribute('data-tip', tip || b.getAttribute('data-tip') || '');
+  };
+  setDis('btnResumeAll', !canStart, canStart ? '继续所有暂停的任务' : '暂时没有可继续的任务');
+  setDis('btnPauseAll', !canPause, canPause ? '暂停所有进行中的任务' : '没有正在下载的任务');
+  setDis('btnClearDone', !canClear, canClear ? '清空已完成记录' : '还没有已完成的记录');
+  const pb = document.getElementById('btnParse');
+  if (pb && !parsing) {
+    pb.disabled = !canParse;
+    const tip = canParse ? '解析链接（回车同效）' : '先输入或粘贴链接';
+    pb.title = tip;
+    pb.setAttribute('data-tip', tip);
+  }
 }
 function renderTasks() {
   const list = document.getElementById('taskList');
@@ -340,11 +368,15 @@ function handleExternal(url) {
   analyze();
 }
 
+let parsing = false;
+
 async function analyze() {
   const u = document.getElementById('urlInput').value.trim();
   if (!u) { focusUrl(); return; }
+  if (parsing) return;
   if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
   const btn = document.getElementById('btnParse');
+  parsing = true;
   btn.disabled = true; btn.textContent = '解析中…';
   document.getElementById('analysis').classList.add('hidden');
   try {
@@ -354,8 +386,9 @@ async function analyze() {
   } catch (e) {
     toast('解析失败：' + (e.message || e));
   } finally {
-    btn.disabled = false;
+    parsing = false;
     btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析`;
+    syncActions();
   }
 }
 
@@ -690,6 +723,9 @@ function bindEvents() {
 
   // 输入与解析
   document.getElementById('btnParse').addEventListener('click', analyze);
+  const urlInput = document.getElementById('urlInput');
+  urlInput.addEventListener('input', () => syncActions());
+  urlInput.addEventListener('paste', () => setTimeout(syncActions, 0));
   document.getElementById('urlInput').addEventListener('keydown', e => { if (e.key === 'Enter') analyze(); });
   document.getElementById('btnPaste').addEventListener('click', async () => {
     try {

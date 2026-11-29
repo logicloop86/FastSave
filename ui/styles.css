@@ -314,7 +314,7 @@ body:not(.win) .win-ctrls { display: none; }
 }
 .parse .ico { width: 14px; height: 14px; stroke: #fff; }
 .parse:hover { filter: brightness(1.04); }
-.parse:disabled { opacity: .72; cursor: default; filter: none; }
+.parse:disabled { opacity: 1; cursor: default; filter: none; background: #d6e3ef; background-image: none; color: #8ea4b9; box-shadow: none; }
 
 /* 解析结果 */
 .analysis {
@@ -413,6 +413,12 @@ body:not(.win) .win-ctrls { display: none; }
 }
 .ghost .ico { width: 13px; height: 13px; stroke: #6f87a0; }
 .ghost:hover { background: #f7fafe; border-color: #cfe1f2; }
+.btn-run:hover:not(:disabled) { filter: brightness(1.04); }
+.btn-run:disabled, .parse:disabled, .ghost:disabled { cursor: default; box-shadow: none; }
+.btn-run:disabled { background: #d6e3ef; background-image: none; color: #8ea4b9; }
+.ghost:disabled { background: #fff; border-color: #f0f4f9; color: #b3bfcd; }
+.ghost:disabled .ico { stroke: #b7c2cf; }
+.ghost:disabled:hover { background: #fff; border-color: #f0f4f9; color: #b3bfcd; }
 .ghost.danger-ghost .ico { stroke: #8a93a3; }
 .ghost.danger-ghost:hover { background: #fdf1f0; border-color: #f8d7d3; color: var(--danger); }
 .ghost.danger-ghost:hover .ico { stroke: var(--danger); }
@@ -800,6 +806,8 @@ body:not(.win) .win-ctrls { display: none; }
   .task { padding: 8px 10px; }
   .thumb { width: 42px; height: 42px; flex-basis: 42px; }
 }
+
+
 
 
 

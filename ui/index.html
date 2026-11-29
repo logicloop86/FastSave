@@ -110,13 +110,13 @@
           <span class="engine-pill" id="enginePill"><i></i><b>引擎已激活</b></span>
         </div>
         <div class="ph-right">
-          <button class="btn-run" id="btnResumeAll" title="继续所有暂停中的任务" data-tip="继续所有暂停的任务">
+          <button class="btn-run" id="btnResumeAll" title="暂时没有可继续的任务" data-tip="暂时没有可继续的任务" disabled>
             <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部开始
           </button>
-          <button class="ghost" id="btnPauseAll" title="暂停所有进行中的任务" data-tip="暂停所有进行中的任务">
+          <button class="ghost" id="btnPauseAll" title="没有正在下载的任务" data-tip="没有正在下载的任务" disabled>
             <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".9"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".9"/></svg>全部暂停
           </button>
-          <button class="ghost danger-ghost" id="btnClearDone" title="清空已完成记录" data-tip="清空已完成记录">
+          <button class="ghost danger-ghost" id="btnClearDone" title="还没有已完成的记录" data-tip="还没有已完成的记录" disabled>
             <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>清空
           </button>
         </div>
@@ -133,7 +133,7 @@
           <button class="paste" id="btnPaste" title="从剪贴板粘贴链接">
             <svg viewBox="0 0 24 24" class="ico"><rect x="6.4" y="4.6" width="11.2" height="14.8" rx="2"/><path d="M9.4 4.6V3.4h5.2v1.2"/><path d="M9.4 10.4h5.2M9.4 14.2h5.2"/></svg>粘贴
           </button>
-          <button class="parse" id="btnParse" title="解析链接（回车同效）">
+          <button class="parse" id="btnParse" title="先输入或粘贴链接" data-tip="先输入或粘贴链接" disabled>
             <svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析
           </button>
         </div>
@@ -299,3 +299,4 @@
 <script src="app.js"></script>
 </body>
 </html>
+
