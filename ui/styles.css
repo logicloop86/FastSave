@@ -449,28 +449,63 @@ body.win .topbar { padding-left: 16px; }
 .t-prog { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
 .p-label { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: #7f8da0; white-space: nowrap; }
 .p-label .ico { width: 12px; height: 12px; stroke: #8a97a9; }
-.p-bar { flex: 1; min-width: 50px; display: flex; gap: 4px; height: 7px; }
+.seg-wrap { flex: 1; min-width: 60px; display: flex; flex-direction: column; gap: 2px; }
+.seg-nums { display: flex; gap: 3px; }
+.seg-nums b {
+  flex: 1; min-width: 0; text-align: center;
+  font-size: 9px; font-weight: 600; color: #a7b2c1;
+  font-variant-numeric: tabular-nums;
+}
+.seg-nums b.run { color: #1b7cb7; }
+.seg-nums b.ok { color: #1c9265; }
+.seg-nums b.err { color: #c4392f; }
+.p-bar { flex: 0 0 auto; min-width: 50px; display: flex; gap: 3px; height: 16px; }
 /* 每个切片各自贪一条进度：几线程就几条动画 */
-.seg { flex: 1; position: relative; border-radius: 4px; background: #e4eaf2; overflow: hidden; }
-.seg > i { display: block; height: 100%; width: 0; border-radius: 4px; background: #cfdbe9; transition: width .28s ease; }
-.seg.ok > i { background: #22a06b; }
-.seg.err > i { background: #e4564d; }
+.seg {
+  flex: 1; min-width: 0; position: relative;
+  border-radius: 5px; overflow: hidden;
+  background: linear-gradient(180deg, #eef3f9, #e2e9f2);
+  box-shadow: inset 0 1px 2px rgba(23, 45, 75, .07);
+}
+.seg.wait::after {
+  content: ''; position: absolute; inset: 0; opacity: .34;
+  background: repeating-linear-gradient(115deg, rgba(255, 255, 255, 0) 0 7px, rgba(255, 255, 255, .7) 7px 11px);
+}
+.seg > i {
+  display: block; height: 100%; width: 0; border-radius: 5px;
+  background: linear-gradient(180deg, #bccad9, #a8b9cb);
+  transition: width .5s cubic-bezier(.22, .61, .36, 1);
+}
+.seg.ok > i {
+  background: linear-gradient(180deg, #33bd80, #199a66);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35);
+}
+.seg.err > i { background: linear-gradient(180deg, #ef6a60, #d64a40); }
+.seg.run { box-shadow: inset 0 1px 2px rgba(23, 45, 75, .07), 0 0 0 1px rgba(46, 143, 216, .26); }
 .seg.run > i {
-  position: relative;
-  background: linear-gradient(90deg, #2f8fd8, #79c8f6);
-  overflow: hidden;
+  position: relative; overflow: hidden;
+  background: linear-gradient(90deg, #1e82cf, #5ec0f0 55%, #8fd7fa);
+  box-shadow: inset -2px 0 0 rgba(255, 255, 255, .85), inset 0 1px 0 rgba(255, 255, 255, .4);
 }
 .seg.run > i::after {
-  content: '';
-  position: absolute; top: 0; bottom: 0; width: 45%;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, .75), rgba(255, 255, 255, 0));
-  animation: segflow 1.1s linear infinite;
+  content: ''; position: absolute; top: 0; bottom: 0; left: 0; right: 0;
+  background: repeating-linear-gradient(115deg, rgba(255, 255, 255, 0) 0 10px, rgba(255, 255, 255, .42) 10px 16px);
+  animation: segslip .9s linear infinite;
 }
-@keyframes segflow { from { left: -50%; } to { left: 110%; } }
-.single-bar { flex: 1; min-width: 50px; height: 7px; border-radius: 4px; background: #e4eaf2; overflow: hidden; }
-.single-bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #3aa9e6, #0b6fb9); transition: width .3s ease; }
-.single-bar.done i { background: #22a06b; }
-.single-bar.err i { background: #e4564d; }
+@keyframes segslip { from { transform: translateX(-16px); } to { transform: translateX(0); } }
+.single-bar {
+  flex: 1; min-width: 50px; height: 16px; border-radius: 5px; overflow: hidden;
+  background: linear-gradient(180deg, #eef3f9, #e2e9f2);
+  box-shadow: inset 0 1px 2px rgba(23, 45, 75, .07);
+}
+.single-bar i {
+  display: block; height: 100%; width: 0;
+  background: linear-gradient(90deg, #3aa9e6, #0b6fb9);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35);
+  transition: width .5s cubic-bezier(.22, .61, .36, 1);
+}
+.single-bar.done i { background: linear-gradient(180deg, #33bd80, #199a66); }
+.single-bar.err i { background: linear-gradient(180deg, #ef6a60, #d64a40); }
 .p-pct { flex: 0 0 34px; text-align: right; font-size: 11.5px; font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .t-actions { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
 .t-actions .icon-btn { width: 28px; height: 28px; border-radius: 7px; border-color: transparent; background: transparent; }
@@ -668,3 +703,4 @@ body.win .topbar { padding-left: 16px; }
   .task { padding: 8px 10px; }
   .thumb { width: 42px; height: 42px; flex-basis: 42px; }
 }
+

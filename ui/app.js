@@ -106,17 +106,21 @@ function segBar(t) {
   const p = pct(t);
   const segs = (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
   if (segs.length > 1) {
+    const cells = segs.map(sg => {
+      const ok = sg.status === 'done' || (sg.total && sg.done >= sg.total);
+      const run = sg.status === 'active';
+      const err = sg.status === 'error';
+      const cls = ok ? 'ok' : err ? 'err' : run ? 'run' : 'wait';
+      const inner = ok ? 100 : sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0;
+      const tip = `分片 ${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}`;
+      return { cls, inner, tip };
+    });
+    const nums = cells.length <= 6
+      ? `<div class="seg-nums">${cells.map(c => `<b class="${c.cls}">${c.cls === 'err' ? '!' : c.cls === 'wait' && c.inner === 0 ? '–' : c.inner.toFixed(0) + '%'}</b>`).join('')}</div>`
+      : '';
     return {
-      label: `${segs.length} 分片并行:`,
-      bar: `<div class="p-bar">${segs.map(sg => {
-        const ok = sg.status === 'done' || (sg.total && sg.done >= sg.total);
-        const run = sg.status === 'active';
-        const err = sg.status === 'error';
-        const cls = ok ? 'ok' : err ? 'err' : run ? 'run' : 'seg';
-        const inner = ok ? 100 : sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0;
-        const tip = `分片 ${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}`;
-        return `<span class="seg ${cls}" title="${tip}"><i style="width:${inner.toFixed(1)}%"></i></span>`;
-      }).join('')}</div>`,
+      label: cells.some(c => c.cls === 'run') ? '并行下载:' : '分片进度:',
+      bar: `<div class="seg-wrap">${nums}<div class="p-bar">${cells.map(c => `<span class="seg ${c.cls}" title="${c.tip}"><i style="width:${c.inner.toFixed(1)}%"></i></span>`).join('')}</div></div>`,
       pct: p,
     };
   }
@@ -776,3 +780,4 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
