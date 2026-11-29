@@ -579,6 +579,9 @@ function bindEvents() {
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); search.focus(); search.select(); }
   });
+  // Windows 上没有 ⌘，快捷键提示按平台显示
+  const kbdHint = document.querySelector('.kbd');
+  if (kbdHint && !/Mac|iPhone|iPad/.test(navigator.platform || '')) kbdHint.textContent = 'Ctrl K';
 
   // 侧栏
   document.getElementById('sideNav').addEventListener('click', e => {
@@ -654,7 +657,8 @@ function bindEvents() {
     }
     pop.classList.toggle('hidden', !willOpen);
   };
-  document.getElementById('btnClip').addEventListener('click', e => toggleClip(e.currentTarget));
+  const clipTop = document.getElementById('btnClip');
+  if (clipTop) clipTop.addEventListener('click', e => toggleClip(e.currentTarget));
   const clip2 = document.getElementById('btnClip2');
   if (clip2) clip2.addEventListener('click', e => toggleClip(e.currentTarget));
   document.getElementById('btnClipClear').addEventListener('click', () => { localStorage.removeItem(CLIP_KEY); renderClipPop(); });
