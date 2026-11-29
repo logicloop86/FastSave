@@ -107,7 +107,7 @@ function segBar(t) {
   const segs = (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
   if (segs.length > 1) {
     return {
-      label: `${segs.length} 线程实时分块传输:`,
+      label: `${segs.length} 分片并行:`,
       bar: `<div class="p-bar">${segs.map(sg => {
         const ok = sg.status === 'done' || (sg.total && sg.done >= sg.total);
         const run = sg.status === 'active';
@@ -119,7 +119,7 @@ function segBar(t) {
     };
   }
   return {
-    label: t.status === 'done' ? '单线程下载完成:' : '单线程传输:',
+    label: t.status === 'done' ? '单线程完成:' : '单线程:',
     bar: `<div class="single-bar ${t.status === 'done' ? 'done' : t.status === 'error' ? 'err' : ''}"><i style="width:${p}%"></i></div>`,
     pct: p,
   };
@@ -157,8 +157,8 @@ function taskHTML(t) {
     ? `<div class="thumb"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`
     : `<div class="thumb">${ICON[tileOf(t)]}${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`;
 
-  const play = done ? `<button class="play-btn" data-act="play" data-id="${t.id}">${ICON.play} 即时播放</button>` : '';
-  const toggle = done ? '' : `<button class="icon-btn" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" title="${paused ? '继续' : '暂停'}">${paused ? ICON.play : ICON.pause}</button>`;
+  const play = done ? `<button class="play-btn" data-act="play" data-id="${t.id}" title="用系统播放器打开">${ICON.play} 即时播放</button>` : '';
+  const toggle = done ? '' : `<button class="icon-btn" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" title="${paused ? '继续下载' : '暂停下载'}" data-tip="${paused ? '继续' : '暂停'}">${paused ? ICON.play : ICON.pause}</button>`;
 
   return `
   <div class="task" data-id="${t.id}">
@@ -178,9 +178,9 @@ function taskHTML(t) {
     <div class="t-actions">
       ${play}
       ${waiting ? '' : toggle}
-      <button class="icon-btn" data-act="folder" data-id="${t.id}" title="打开所在目录">${ICON.folder}</button>
-      <button class="icon-btn" data-act="copy" data-id="${t.id}" title="复制下载链接">${ICON.link}</button>
-      <button class="icon-btn danger" data-act="remove" data-id="${t.id}" title="移除">${ICON.close}</button>
+      <button class="icon-btn" data-act="folder" data-id="${t.id}" title="打开所在目录" data-tip="打开目录">${ICON.folder}</button>
+      <button class="icon-btn" data-act="copy" data-id="${t.id}" title="复制下载链接" data-tip="复制链接">${ICON.link}</button>
+      <button class="icon-btn danger" data-act="remove" data-id="${t.id}" title="移除任务（进回收站）" data-tip="移除">${ICON.close}</button>
     </div>
   </div>`;
 }
