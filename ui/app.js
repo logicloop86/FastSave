@@ -67,6 +67,16 @@ function pct(t) {
   if (!t.total) return t.status === 'done' ? 100 : 0;
   return Math.min(100, Math.max(0, (t.done / t.total) * 100));
 }
+/* 单个分片格里的百分比：0 不写成 0.0%，满格写 100% */
+function pctLabel(v) {
+  if (!(v > 0)) return '0%';
+  if (v >= 99.5) return '100%';
+  return v >= 10 ? Math.round(v) + '%' : v.toFixed(1) + '%';
+}
+/* 整卡百分比：保留一位小数，收尾时才是 100% */
+function totalPctLabel(v) {
+  return v >= 99.95 ? '100%' : v.toFixed(1) + '%';
+}
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } }
 function baseDir(p) { const s = String(p || '').replace(/\/+$/, ''); return s.split(/[\\/]/).pop() || s; }
@@ -168,7 +178,7 @@ function metaHTML(t) {
   const done = t.status === 'done';
   kv.push(done
     ? `<span class="kv">已落盘 <b>${bytes(total || d)}</b> <em>100%</em></span>`
-    : `<span class="kv">已载 <b>${bytes(d)}</b> <em>/ ${bytes(total)}</em> <em>${p.toFixed(1)}%</em></span>`);
+    : `<span class="kv">已载 <b>${bytes(d)}</b> <em>/ ${bytes(total)}</em> <em>${totalPctLabel(p)}</em></span>`);
   if (t.status === 'active') {
     kv.push(`<span class="kv">速率 <b class="spd">${speed(t.speed)}</b></span>`);
     const rem = Math.max(0, total - d);
@@ -199,11 +209,12 @@ function cabHTML(t) {
     cells = segs.map(sg => {
       const st = cellState(sg, t);
       const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
-      return `<span class="cell ${st}${inner < 55 ? ' dim' : ''}" style="--k:${sg.idx}" title="T${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)}"><i style="width:${inner.toFixed(1)}%"></i><b>T${sg.idx + 1}</b></span>`;
+      const pctTxt = pctLabel(inner);
+      return `<span class="cell ${st}${inner < 55 ? ' dim' : ''}" style="--k:${sg.idx}" title="T${sg.idx + 1} · ${bytes(sg.done || 0)} / ${bytes(sg.total || 0)} · ${pctTxt}"><i style="width:${inner.toFixed(1)}%"></i><b>T${sg.idx + 1}</b><s>${pctTxt}</s></span>`;
     }).join('');
   } else {
     const st = done ? 'ok' : err ? 'err' : paused ? 'hold' : 'run';
-    cells = `<span class="cell ${st} solo" title="单线程写入"><i style="width:${p.toFixed(1)}%"></i><b>T1</b></span>`;
+    cells = `<span class="cell ${st} solo" title="单线程写入 · ${p.toFixed(2)}%"><i style="width:${p.toFixed(1)}%"></i><b>单线程</b><s>${pctLabel(p)}</s></span>`;
   }
 
   const okN = segs.filter(s => cellState(s, t) === 'ok').length;
@@ -224,7 +235,7 @@ function cabHTML(t) {
       <div class="cab-head">
         <span class="cab-t">${ICON.grid}全量落盘进度</span>
         <span class="cab-num">${bytes(t.done || 0)} <em>/ ${bytes(total)}</em></span>
-        <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${p.toFixed(2)}%</span>
+        <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${totalPctLabel(p)}</span>
       </div>
       <div class="cab-bar"><i style="width:${p.toFixed(2)}%"></i></div>
       <div class="cab-seg">
@@ -321,7 +332,7 @@ function patchTaskNode(node, t) {
   if (numEl && numEl.innerHTML !== numTxt) numEl.innerHTML = numTxt;
 
   const pctEl = node.querySelector('.cab-pct');
-  const pctTxt = p.toFixed(2) + '%';
+  const pctTxt = totalPctLabel(p);
   if (pctEl && pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
 
   const fill = node.querySelector('.cab-bar > i');
@@ -339,10 +350,14 @@ function patchTaskNode(node, t) {
       const st = cellState(sg, t);
       const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : 0);
       const cell = cells[i];
-      if (cell.classList.contains(st) === false) cell.className = `cell ${st}`;
+      const cls = `cell ${st}${inner < 55 ? ' dim' : ''}`;
+      if (cell.className !== cls) cell.className = cls;
       const w = inner.toFixed(1) + '%';
       const bar = cell.querySelector('i');
       if (bar && bar.style.width !== w) bar.style.width = w;
+      const lab = cell.querySelector('s');
+      const lt = pctLabel(inner);
+      if (lab && lab.textContent !== lt) lab.textContent = lt;
     });
     const calEl = node.querySelector('.cab-cal');
     if (calEl) {
@@ -359,10 +374,14 @@ function patchTaskNode(node, t) {
     const cell = node.querySelector('.cab-cells .cell');
     if (cell) {
       const st = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : t.status === 'paused' ? 'hold' : 'run';
-      if (!cell.classList.contains(st)) cell.className = `cell ${st} solo`;
+      const cls = `cell ${st} solo`;
+      if (cell.className !== cls) cell.className = cls;
       const bar = cell.querySelector('i');
       const w = p.toFixed(1) + '%';
       if (bar && bar.style.width !== w) bar.style.width = w;
+      const lab = cell.querySelector('s');
+      const lt = pctLabel(p);
+      if (lab && lab.textContent !== lt) lab.textContent = lt;
     }
   }
   return node;

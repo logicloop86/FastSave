@@ -1162,18 +1162,26 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 
 .cab-cells { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); gap: 3px; }
 .cell {
-  position: relative; height: 20px; border-radius: 4px; overflow: hidden;
-  background: #e9eff7; display: grid; place-items: center;
+  position: relative; height: 27px; border-radius: 4px; overflow: hidden;
+  background: #e9eff7;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 0; line-height: 1;
 }
 .cell i {
   position: absolute; left: 0; top: 0; bottom: 0; width: 0;
   background: linear-gradient(180deg, #57a7ea, #2f7ed0);
   transition: width .2s linear;
 }
-.cell b { position: relative; font-size: 9px; font-weight: 600; color: #5d7186; letter-spacing: .3px; }
+.cell b { position: relative; font-size: 8px; font-weight: 600; color: #7b8ea3; letter-spacing: .3px; }
+.cell s {
+  position: relative; margin-top: 1px;
+  font-size: 10.5px; font-weight: 700; line-height: 1;
+  font-variant-numeric: tabular-nums; text-decoration: none; color: #46596e;
+}
 .cell.run b { color: #fff; text-shadow: 0 1px 2px rgba(9, 40, 80, .35); }
 /* 进度不到一半时底下的填充盖不住字，改用深色字，别出现"白字压浅蓝" */
-.cell.run.dim b { color: #123b5c; text-shadow: 0 1px 0 rgba(255, 255, 255, .5); }
+.cell.run.dim b { color: #2a5a80; text-shadow: 0 1px 0 rgba(255, 255, 255, .5); }
+.cell.run.dim s { color: #123b5c; text-shadow: 0 1px 0 rgba(255, 255, 255, .5); }
 .cell.run i::after {
   content: ''; position: absolute; inset: 0;
   background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, .34) 50%, transparent 70%);
@@ -1184,14 +1192,18 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 @keyframes cabSweep { to { transform: translateX(100%); } }
 .cell.ok { background: #12855a; }
 .cell.ok i { display: none; }
-.cell.ok b { color: #fff; }
+.cell.ok b { color: rgba(255,255,255,.82); }
+.cell.ok s { color: #fff; }
 .cell.hold { background: #fbf1de; }
 .cell.hold i { background: linear-gradient(180deg, #f0bd5c, #dfa032); }
-.cell.hold b { color: #7a5510; }
+.cell.hold b { color: #8a6620; }
+.cell.hold s { color: #6e4a08; }
 .cell.err { background: #fbe6e3; }
 .cell.err i { background: linear-gradient(180deg, #e0726a, #cf4a40); }
-.cell.err b { color: #fff; }
-.cell.wait b { color: #8b99aa; }
+.cell.err b { color: rgba(255,255,255,.85); }
+.cell.err s { color: #fff; }
+.cell.wait b { color: #9aa8b7; }
+.cell.wait s { color: #8b99aa; font-weight: 600; }
 
 .cab-foot {
   display: flex; align-items: center; justify-content: space-between;
