@@ -796,6 +796,9 @@ fn start_aria2(engine: &Arc<Engine>) -> Result<(), String> {
     if limit > 0 {
         cmd.arg(format!("--max-overall-download-limit={}K", limit * 1024));
     }
+    if let Some(px) = system_proxy() {
+        cmd.arg(format!("--all-proxy={px}"));
+    }
     let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let _ = fs::write(engine.data_dir.join("aria2.pid"), child.id().to_string());
     *engine.aria.lock().unwrap() = Some(child);
@@ -1632,6 +1635,9 @@ fn fps_text(fps: f32) -> &'static str {
 
 async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
     let mut cmd = tokio::process::Command::new(exe);
+    if let Some(px) = system_proxy() {
+        cmd.arg("--proxy").arg(px);
+    }
     cmd.args(["-J", "--no-warnings", "--no-playlist", "--skip-download", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1906,6 +1912,49 @@ fn bin_dir() -> PathBuf {
 
 fn default_download_dir() -> PathBuf {
     home_dir().join("Downloads")
+}
+
+/// 取系统代理：优先环境变量，其次 Windows 的 WinINET 设置（Clash / v2rayN 等都会写这里）。
+/// 国内机器上直连常常失败，下载器必须显式带上代理，否则大厂 CDN 之外一律超时。
+fn system_proxy() -> Option<String> {
+    for k in ["FASTSAVE_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+        let on = Command::new("reg").args(["query", key, "/v", "ProxyEnable"]).output().ok()?;
+        if !String::from_utf8_lossy(&on.stdout).contains("0x1") {
+            return None;
+        }
+        let out = Command::new("reg").args(["query", key, "/v", "ProxyServer"]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let line = s.lines().find(|l| l.contains("ProxyServer"))?;
+        let val = line.split_whitespace().last()?.trim().to_string();
+        if val.is_empty() {
+            return None;
+        }
+        // 可能写成 http=127.0.0.1:7890;https=127.0.0.1:7890
+        let val = if val.contains('=') {
+            val.split(';')
+                .find_map(|p| p.split_once('=').map(|(k, v)| (k, v)))
+                .map(|(k, v)| if k == "https" { v.to_string() } else { String::new() })
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    val.split(';').find_map(|p| p.split_once('=').map(|(_, v)| v.to_string()))
+                })?
+        } else {
+            val
+        };
+        return Some(if val.contains("://") { val } else { format!("http://{val}") });
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn ensure_aria(handle: &AppHandle) -> Option<PathBuf> {
