@@ -585,6 +585,19 @@ function bindEvents() {
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
   if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
 
+  // Windows 无边框窗口：自绘最小化 / 最大化 / 关闭
+  const winApi = window.__TAURI__ && window.__TAURI__.window;
+  const appWin = winApi ? winApi.getCurrentWindow() : null;
+  document.querySelectorAll('[data-win]').forEach(b => b.addEventListener('click', async () => {
+    if (!appWin) return;
+    try {
+      const act = b.dataset.win;
+      if (act === 'min') await appWin.minimize();
+      else if (act === 'max') await appWin.toggleMaximize();
+      else await appWin.close();
+    } catch (err) { console.warn('window action failed', err); }
+  }));
+
   // 顶栏 / 投放区快捷入口
   const openers = document.querySelectorAll('[data-open]');
   openers.forEach(b => b.addEventListener('click', () => openModal(b.dataset.open)));

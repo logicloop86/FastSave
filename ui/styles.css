@@ -105,6 +105,22 @@ body.win .topbar { padding-left: 16px; }
 .ver { font-size: 10.5px; color: #7c8ba0; background: #f3f6fa; border-radius: 999px; padding: 2px 7px; }
 
 .top-spacer { flex: 1 1 auto; height: 100%; }
+
+/* Windows 自绘窗口按钮（无边框窗口） */
+.win-ctrls { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; margin-left: 2px; }
+.win-btn {
+  width: 30px; height: 30px; flex: 0 0 30px;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--radius-sm);
+  background: transparent; cursor: pointer;
+  transition: background .15s ease;
+}
+.win-btn .ico { width: 13px; height: 13px; stroke: #61728a; }
+.win-btn:hover { background: #eef3f9; }
+.win-btn.close:hover { background: #e5484d; }
+.win-btn.close:hover .ico { stroke: #fff; }
+body:not(.win) .win-ctrls { display: none; }
+
 .top-ico {
   width: 30px; height: 30px; flex: 0 0 30px;
   display: grid; place-items: center;

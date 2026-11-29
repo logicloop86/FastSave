@@ -24,6 +24,19 @@
     <button class="icon-btn top-ico" id="btnClip2" title="剪贴板历史" data-tip="剪贴板历史">
       <svg viewBox="0 0 24 24" class="ico"><rect x="5.2" y="3.8" width="13.6" height="16.6" rx="2.8"/><path d="M9.2 3.8V2.9a1 1 0 0 1 1-1h3.6a1 1 0 0 1 1 1v0.9"/><path d="M8.6 8.8h6.8M8.6 12.2h6.8M8.6 15.6h4.2"/></svg>
     </button>
+
+    <!-- Windows 无边框窗口的自绘窗口按钮（macOS 上由系统红绿灯承担，CSS 隐藏） -->
+    <div class="win-ctrls">
+      <button class="win-btn" data-win="min" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 24 24" class="ico"><path d="M6 12h12"/></svg>
+      </button>
+      <button class="win-btn" data-win="max" title="最大化 / 还原" aria-label="最大化或还原">
+        <svg viewBox="0 0 24 24" class="ico"><rect x="6.4" y="6.4" width="11.2" height="11.2" rx="1.6"/></svg>
+      </button>
+      <button class="win-btn close" data-win="close" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" class="ico"><path d="M7.4 7.4l9.2 9.2M16.6 7.4l-9.2 9.2"/></svg>
+      </button>
+    </div>
   </header>
 
   <main class="shell">

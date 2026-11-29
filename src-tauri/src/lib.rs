@@ -2301,6 +2301,10 @@ pub fn run() {
 
             // 窗口尺寸：默认 900×600（这套布局正好完整展示），并记住用户上次拖出来的大小。
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                if let Ok(h) = win.hwnd() {
+                    platform::round_corners(h.0 as isize);
+                }
                 let saved: Option<(f64, f64)> = fs::read_to_string(data_dir.join("window.json"))
                     .ok()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())

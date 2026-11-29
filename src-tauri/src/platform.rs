@@ -220,6 +220,23 @@ fn disk_usage_mac(p: &Path) -> (u64, u64) {
 }
 
 #[cfg(target_os = "windows")]
+pub fn round_corners(hwnd: isize) {
+    // 无边框窗口默认是直角，Windows 11 下让 DWM 按系统风格裁圆角；Win10 上该属性无效，直接忽略。
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const i32, size: u32) -> i32;
+    }
+    let pref: i32 = 2;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, 33, &pref, std::mem::size_of::<i32>() as u32);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn round_corners(_hwnd: isize) {}
+
+#[cfg(target_os = "windows")]
 fn disk_usage_win(p: &Path) -> (u64, u64) {
     // 每秒刷新都会调用一次：绝不能再起 powershell（那是每秒一个黑框的真正来源），
     // 直接走 Win32 GetDiskFreeSpaceExW，零进程、零窗口。
