@@ -169,6 +169,15 @@
         </div>
 
         <div class="qc-body" id="body">
+          <div class="sniff-bar hidden" id="sniffBar">
+            <svg viewBox="0 0 24 24" class="sb-ico"><circle cx="12" cy="12" r="2.4"/><path d="M7.4 7.4a6.5 6.5 0 0 0 0 9.2M16.6 7.4a6.5 6.5 0 0 1 0 9.2"/><path d="M4.4 4.4a10.8 10.8 0 0 0 0 15.2M19.6 4.4a10.8 10.8 0 0 1 0 15.2"/></svg>
+            <span class="sb-text">扩展嗅探到 <b id="sbCount">0</b> 个资源，等你确认</span>
+            <button class="ghost sm" id="sbJoinAll">全部加入</button>
+            <button class="sb-link" id="sbView">去资源嗅探</button>
+            <button class="sb-x" id="sbClose" title="这批先忽略" aria-label="忽略这批嗅探结果">
+              <svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg>
+            </button>
+          </div>
           <div class="filter-bar hidden" id="filterBar">
             <span class="fb-text" id="fbText"></span>
             <button class="ghost sm" id="btnClearFilter">取消筛选</button>
@@ -195,6 +204,9 @@
             <span class="qc-count" id="sniffCount">0 条</span>
           </div>
           <div class="ph-right">
+            <button class="btn-run" id="btnSniffAll" title="把列表里的资源全部加入下载队列" data-tip="全部加入下载队列" disabled>
+              <svg viewBox="0 0 24 24" class="ico"><path d="M12 4.6v9.2M8.2 10.6 12 14.4l3.8-3.8"/><path d="M5 18.4h14"/></svg>全部加入
+            </button>
             <button class="ghost" id="btnClearSniff" title="清空嗅探列表">
               <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>清空列表
             </button>
@@ -259,6 +271,16 @@
       <div class="set-row"><label>接管 magnet: 磁力链接</label><div class="r"><button class="switch" id="setMagnet" role="switch" aria-checked="false" aria-label="接管磁力链接"></button></div></div>
       <div class="set-note">后台运行时照样接活：浏览器扩展嗅探到的资源、系统里双击的磁力链、拖到窗口或任务栏的下载链接，都会直接进本软件队列。</div>
 
+      <div class="set-sep">嗅探到资源后</div>
+      <div class="set-row"><label>处理方式</label><div class="r">
+        <div class="seg-opt" id="sniffMode">
+          <button class="seg-btn" data-mode="ask" title="嗅探结果只进列表，你点「加入下载」才动">只提醒我</button>
+          <button class="seg-btn" data-mode="queue" title="自动进队列但先暂停，不占带宽">先入队不下载</button>
+          <button class="seg-btn" data-mode="auto" title="命中就直接开始下载">直接开始</button>
+        </div>
+      </div></div>
+      <div class="set-note">只提醒我：只进列表，点「加入下载」才动；先入队不下载：先占位、不占带宽；直接开始：命中就下。网页、图片、m3u8/ts 分片在任何模式下都不会被自动接手。</div>
+
       <div class="set-sep">运行状态</div>
       <div class="set-row"><label>下载引擎 aria2c</label><div class="r"><span class="state" id="engineState">检测中</span></div></div>
       <div class="set-row"><label>解析内核 yt-dlp</label><div class="r"><span class="state" id="ytdlpState">检测中</span></div></div>
@@ -299,4 +321,6 @@
 <script src="app.js"></script>
 </body>
 </html>
+
+
 

@@ -813,3 +813,39 @@ body:not(.win) .win-ctrls { display: none; }
 
 
 
+
+/* 设置里的分段选择器（嗅探处理方式） */
+.seg-opt {
+  display: inline-flex; padding: 2px; gap: 2px;
+  background: #f2f6fb; border: 1px solid #e6eef7; border-radius: 8px;
+}
+.seg-btn {
+  height: 24px; padding: 0 9px; border: 0; border-radius: 6px;
+  background: transparent; color: #5b6b7d; font-size: 11.5px; white-space: nowrap;
+}
+.seg-btn:hover { color: #0d6fb9; }
+.seg-btn.on { background: #fff; color: #0d6fb9; font-weight: 600; box-shadow: 0 1px 3px rgba(15, 40, 70, .12); }
+.seg-btn:focus-visible { outline: 2px solid #54a8e0; outline-offset: 1px; }
+
+/* 队列页顶部：嗅探结果等待确认 */
+.sniff-bar {
+  display: flex; align-items: center; gap: 9px;
+  margin: 0 0 9px; padding: 7px 10px;
+  background: linear-gradient(180deg, #f4faff, #eef6ff);
+  border: 1px solid #dbeafe; border-radius: 10px;
+}
+.sniff-bar.hidden { display: none; }
+.sniff-bar .sb-ico { width: 15px; height: 15px; stroke: #1c7fd0; }
+.sb-text { font-size: 12px; color: #31536f; }
+.sb-text b { color: #0d6fb9; }
+.sb-link {
+  border: 0; background: transparent; color: #0d6fb9;
+  font-size: 12px; font-weight: 600; padding: 0 2px; cursor: pointer;
+}
+.sb-link:hover { text-decoration: underline; }
+.sb-x {
+  margin-left: auto; width: 22px; height: 22px; border: 0; border-radius: 6px;
+  background: transparent; color: #8aa2b8; display: grid; place-items: center;
+}
+.sb-x svg { width: 11px; height: 11px; stroke: currentColor; }
+.sb-x:hover { background: #e6f1fc; color: #3b6f9e; }

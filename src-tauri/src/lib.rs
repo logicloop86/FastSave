@@ -104,6 +104,13 @@ pub struct Settings {
     /// 接管 magnet: 磁力链接（系统里双击磁力链直接丢进本软件）
     #[serde(default)]
     pub magnet_handler: bool,
+    /// 嗅探到资源后怎么处理：ask=只进嗅探列表等确认 / queue=自动入队但先暂停 / auto=直接开始下载
+    #[serde(default = "default_sniff_mode")]
+    pub sniff_mode: String,
+}
+
+fn default_sniff_mode() -> String {
+    "ask".to_string()
 }
 
 fn default_true() -> bool {
@@ -126,6 +133,7 @@ impl Default for Settings {
             autostart: false,
             start_hidden: false,
             magnet_handler: false,
+            sniff_mode: default_sniff_mode(),
         }
     }
 }
@@ -300,7 +308,7 @@ async fn rpc(engine: &Engine, method: &str, params: Value) -> Result<Value, Stri
     Ok(data.get("result").cloned().unwrap_or(Value::Null))
 }
 
-async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>) -> Result<String, String> {
+async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>, pause: bool) -> Result<String, String> {
     // 每个任务按当前「线程」设置切片，4 线程就是 4 个分片
     let threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
     let mut opts = json!({
@@ -315,12 +323,18 @@ async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&st
             opts["referer"] = json!(r);
         }
     }
+    if pause {
+        opts["pause"] = json!("true");
+    }
     let r = rpc(engine, "aria2.addUri", json!([[url], opts])).await?;
     r.as_str().map(|s| s.to_string()).ok_or_else(|| "aria2 未返回 gid".to_string())
 }
 
-async fn aria_add_torrent(engine: &Engine, url: &str, dir: &str) -> Result<String, String> {
-    let opts = json!({ "dir": dir, "seed-time": "0", "bt-save-metadata": "true" });
+async fn aria_add_torrent(engine: &Engine, url: &str, dir: &str, pause: bool) -> Result<String, String> {
+    let mut opts = json!({ "dir": dir, "seed-time": "0", "bt-save-metadata": "true" });
+    if pause {
+        opts["pause"] = json!("true");
+    }
     let r = rpc(engine, "aria2.addUri", json!([[url], opts])).await?;
     r.as_str().map(|s| s.to_string()).ok_or_else(|| "aria2 未返回 gid".to_string())
 }
@@ -1288,6 +1302,7 @@ async fn add_task_impl(
     url: &str,
     dir_override: Option<String>,
     sel: Option<String>,
+    start: bool,
 ) -> Result<String, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -1321,7 +1336,7 @@ async fn add_task_impl(
         url: url.to_string(),
         kind: kind.to_string(),
         fmt,
-        status: "waiting".into(),
+        status: if start { "waiting".to_string() } else { "paused".to_string() },
         total: 0,
         done: 0,
         speed: 0,
@@ -1341,7 +1356,7 @@ async fn add_task_impl(
             return Err("下载引擎未连接".into());
         }
         if url.starts_with("magnet:") || ext == "torrent" {
-            let gid = aria_add_torrent(engine, url, &dir).await?;
+            let gid = aria_add_torrent(engine, url, &dir, !start).await?;
             task.gid = Some(gid.clone());
             task.id = gid;
         } else {
@@ -1382,7 +1397,7 @@ async fn add_task_impl(
                 task.total = total_len;
                 task.source = "fast".into();
             } else {
-                let gid = aria_add_uri(engine, url, &dir, None).await?;
+                let gid = aria_add_uri(engine, url, &dir, None, !start).await?;
                 task.gid = Some(gid.clone());
                 task.id = gid;
                 task.source = "aria".into();
@@ -1392,11 +1407,11 @@ async fn add_task_impl(
 
     engine.tasks.lock().unwrap().insert(0, task.clone());
     engine.save_tasks();
-    if task.source == "fast" {
+    if task.source == "fast" && start {
         start_fast(engine.clone(), task.id.clone());
     }
 
-    if !use_aria {
+    if !use_aria && start {
         spawn_ytdlp(engine.clone(), id.clone());
     }
     Ok(task.id)
@@ -1409,7 +1424,7 @@ async fn add_task(
     dir: Option<String>,
     sel: Option<String>,
 ) -> Result<String, String> {
-    add_task_impl(&state, &url, dir, sel).await
+    add_task_impl(&state, &url, dir, sel, true).await
 }
 
 #[tauri::command]
@@ -1476,7 +1491,7 @@ async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
                     None => return Err("任务不存在".into()),
                 }
             };
-            let new_gid = aria_add_uri(&state, &url, &dir, None).await.map_err(|e| {
+            let new_gid = aria_add_uri(&state, &url, &dir, None, false).await.map_err(|e| {
                 format!("引擎里已找不到该任务，重新入队失败：{e}")
             })?;
             update_task(&state, &id, |t| {
@@ -1529,7 +1544,7 @@ async fn restore_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), S
         tasks.iter().find(|t| t.id == id).map(|t| t.url.clone()).ok_or("任务不存在")?
     };
     state.tasks.lock().unwrap().retain(|t| t.id != id);
-    add_task_impl(&state, &url, None, None).await?;
+    add_task_impl(&state, &url, None, None, true).await?;
     state.save_tasks();
     Ok(())
 }
@@ -1732,7 +1747,25 @@ async fn add_sniff_task(state: State<'_, Arc<Engine>>, id: String) -> Result<Str
         let sniff = state.sniff.lock().unwrap();
         sniff.iter().find(|s| s.id == id).map(|s| s.url.clone()).ok_or("资源不存在")?
     };
-    add_task_impl(&state, &url, None, None).await
+    let r = add_task_impl(&state, &url, None, None, true).await;
+    if r.is_ok() {
+        state.sniff.lock().unwrap().retain(|s| s.id != id);
+    }
+    r
+}
+
+/// 用户点「全部加入」：把待确认列表里的资源一次性放进队列并开始
+#[tauri::command]
+async fn add_all_sniff(state: State<'_, Arc<Engine>>) -> Result<usize, String> {
+    let urls: Vec<String> = state.sniff.lock().unwrap().iter().map(|s| s.url.clone()).collect();
+    let mut n = 0usize;
+    for u in urls {
+        if add_task_impl(&state, &u, None, None, true).await.is_ok() {
+            n += 1;
+        }
+    }
+    state.sniff.lock().unwrap().clear();
+    Ok(n)
 }
 
 #[tauri::command]
@@ -2057,6 +2090,7 @@ async fn set_settings(
     autostart: Option<bool>,
     start_hidden: Option<bool>,
     magnet_handler: Option<bool>,
+    sniff_mode: Option<String>,
 ) -> Result<Settings, String> {
     {
         let mut s = state.settings.lock().unwrap();
@@ -2090,6 +2124,11 @@ async fn set_settings(
         }
         if let Some(v) = magnet_handler {
             s.magnet_handler = v;
+        }
+        if let Some(v) = sniff_mode {
+            if ["ask", "queue", "auto"].contains(&v.as_str()) {
+                s.sniff_mode = v;
+            }
         }
     }
     // 系统侧登记：只在对应开关被改动时才去碰注册表，避免每次存设置都写一遍
@@ -2265,6 +2304,30 @@ fn ensure_aria(handle: &AppHandle) -> Option<PathBuf> {
 
 /* ============================ 嗅探服务 ============================ */
 
+/// 嗅探「自动接手」的准入条件：只接扩展名明确的文件；
+/// 网页、图片、m3u8/ts 分片这类东西永远只进列表，避免把一个视频拆成几百个碎片拖下来
+fn sniff_auto_ok(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    if u.starts_with("magnet:") {
+        return false;
+    }
+    let base = u.split(['?', '#']).next().unwrap_or(&u);
+    let ext = base.rsplit('.').next().unwrap_or("");
+    const OK: [&str; 32] = [
+        "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "mp3", "m4a", "aac", "wav",
+        "flac", "ogg", "zip", "rar", "7z", "tar", "gz", "iso", "pdf", "apk", "exe", "msi", "dmg",
+        "pkg", "epub", "torrent", "docx", "xlsx", "pptx", "srt",
+    ];
+    const NO: [&str; 15] = [
+        "m3u8", "m4s", "html", "htm", "php", "js", "css", "json", "jpg", "jpeg", "png", "gif",
+        "webp", "svg", "xml",
+    ];
+    if NO.contains(&ext) {
+        return false;
+    }
+    OK.contains(&ext)
+}
+
 fn start_sniff_server(engine: Arc<Engine>) {
     std::thread::spawn(move || {
         let server = match tiny_http::Server::http("127.0.0.1:17890") {
@@ -2320,15 +2383,22 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 continue;
             }
             let target = if src.is_empty() { page.clone() } else { src.clone() };
+            let mode = engine.settings.lock().unwrap().sniff_mode.clone();
             {
                 let mut sniff = engine.sniff.lock().unwrap();
-                sniff.insert(0, SniffItem { id: rand_id("s"), title: if title.is_empty() { target.clone() } else { title }, url: target.clone(), kind: "video".into(), page, at: now() });
+                if !sniff.iter().any(|s| s.url == target) {
+                    sniff.insert(0, SniffItem { id: rand_id("s"), title: if title.is_empty() { target.clone() } else { title }, url: target.clone(), kind: "video".into(), page, at: now() });
+                }
             }
-            let eng = engine.clone();
-            let t = target.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = add_task_impl(&eng, &t, None, None).await;
-            });
+            // ask = 只进列表等人确认；queue = 自动入队（先暂停，不抢带宽）；auto = 直接开始
+            if mode != "ask" && sniff_auto_ok(&target) {
+                let eng = engine.clone();
+                let t = target.clone();
+                let start_now = mode == "auto";
+                tauri::async_runtime::spawn(async move {
+                    let _ = add_task_impl(&eng, &t, None, None, start_now).await;
+                });
+            }
             let _ = req.respond(
                 tiny_http::Response::from_string("{\"ok\":true}")
                     .with_header(h("Content-Type", "application/json"))
@@ -2703,6 +2773,7 @@ pub fn run() {
             stats,
             list_sniff,
             add_sniff_task,
+            add_all_sniff,
             clear_sniff,
             get_settings,
             set_settings,
@@ -2952,3 +3023,10 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
+
+
+
+
+

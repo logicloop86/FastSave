@@ -15,6 +15,7 @@ const state = {
   view: 'all',            // all | downloading | done
   kinds: new Set(),       // video | audio | doc
   query: '',
+  sniffMuted: false,      // 用户点了「这批先忽略」
 };
 
 /* ---------------- 演示数据（浏览器直接打开预览用） ---------------- */
@@ -505,6 +506,12 @@ function renderSniff() {
   const clr = document.getElementById('btnClearSniff');
   if (cnt) cnt.textContent = `${state.sniff.length} 条`;
   if (clr) clr.classList.toggle('hidden', !state.sniff.length);
+  const all = document.getElementById('btnSniffAll');
+  if (all) {
+    all.disabled = !state.sniff.length;
+    const tip = state.sniff.length ? '把列表里的资源全部加入下载队列' : '列表里还没有资源';
+    all.title = tip; all.setAttribute('data-tip', tip);
+  }
   if (!state.sniff.length) {
     list.innerHTML = emptyBlock('sniff');
     return;
@@ -560,6 +567,24 @@ function fillSettings() {
   tg('setAutostart', s.autostart);
   tg('setStartHidden', s.start_hidden);
   tg('setMagnet', s.magnet_handler);
+  const mode = s.sniff_mode || 'ask';
+  document.querySelectorAll('#sniffMode .seg-btn').forEach(b => {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+/* 队列页顶部的「嗅探到 N 个资源」提示条：只提醒，不打断 */
+function renderSniffBar() {
+  const bar = document.getElementById('sniffBar');
+  if (!bar) return;
+  const n = (state.sniff || []).length;
+  const quiet = (state.settings || {}).sniff_mode === 'auto';
+  const show = n > 0 && state.page === 'queue' && !quiet && !state.sniffMuted;
+  bar.classList.toggle('hidden', !show);
+  const c = document.getElementById('sbCount');
+  if (c) c.textContent = n;
 }
 function toggleOf(id) {
   const el = document.getElementById(id);
@@ -632,8 +657,10 @@ async function refresh() {
     const [tasks, stats, sniff] = await Promise.all([inv('list_tasks'), inv('stats'), inv('list_sniff')]);
     state.tasks = tasks || [];
     state.stats = stats || null;
+    const prevIds = new Set((state.sniff || []).map(s => s.id));
     state.sniff = sniff || [];
-    renderTasks(); renderCounts(); renderStats();
+    if (state.sniff.some(s => !prevIds.has(s.id))) state.sniffMuted = false;
+    renderTasks(); renderCounts(); renderStats(); renderSniffBar();
     if (state.page === 'trash') renderTrash();
     if (state.page === 'sniff') renderSniff();
   } catch (e) { console.warn('refresh failed', e); }
@@ -848,6 +875,19 @@ function bindEvents() {
     });
   });
 
+  // 嗅探处理方式：只提醒 / 先入队不下载 / 直接开始
+  const segMode = document.getElementById('sniffMode');
+  if (segMode) {
+    segMode.addEventListener('click', e => {
+      const b = e.target.closest('.seg-btn');
+      if (!b || b.classList.contains('on')) return;
+      document.querySelectorAll('#sniffMode .seg-btn').forEach(x => { x.classList.remove('on'); x.setAttribute('aria-pressed', 'false'); });
+      b.classList.add('on');
+      b.setAttribute('aria-pressed', 'true');
+      saveSettings({ sniff_mode: b.dataset.mode });
+    });
+  }
+
   // 托盘菜单动作 + 外部链接（第二个实例转发 / 磁力链接）
   const evtApi = window.__TAURI__ && window.__TAURI__.event;
   if (evtApi) {
@@ -902,6 +942,24 @@ function bindEvents() {
     catch (er) { toast(String(er.message || er)); }
   });
   document.getElementById('btnClearSniff').addEventListener('click', () => inv('clear_sniff').then(() => { renderSniff(); refresh(); }).catch(() => { }));
+
+  /* 嗅探：一键全部加入 + 队列页提示条 */
+  const joinAllSniff = async () => {
+    const n = state.sniff.length;
+    if (!n) { toast('嗅探列表是空的'); return; }
+    try {
+      const added = await inv('add_all_sniff');
+      toast(`已把 ${added || n} 个资源加入下载队列`);
+      setPage('queue'); await refresh();
+    } catch (er) { toast('加入失败：' + (er.message || er)); }
+  };
+  document.getElementById('btnSniffAll').addEventListener('click', joinAllSniff);
+  document.getElementById('sbJoinAll').addEventListener('click', joinAllSniff);
+  document.getElementById('sbView').addEventListener('click', () => setPage('sniff'));
+  document.getElementById('sbClose').addEventListener('click', () => {
+    state.sniffMuted = true;
+    renderSniffBar();
+  });
 
   // 分页加载
   document.getElementById('body').addEventListener('scroll', e => {
@@ -1001,4 +1059,5 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
 
