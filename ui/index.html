@@ -212,7 +212,9 @@
   <div class="modal-card wide">
     <div class="modal-head"><h3>回收站</h3><button class="modal-x" data-close="trashModal"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg></button></div>
     <div class="simple-list" id="trashList"></div>
-    <div class="modal-foot"><span class="hint">移除的任务先放这里，可恢复或彻底删除</span></div>
+    <div class="modal-foot" id="trashFoot">
+      <span class="hint" id="trashHint">彻底删除后不可找回</span>
+    </div>
   </div>
 </div>
 
@@ -221,8 +223,8 @@
   <div class="modal-card wide">
     <div class="modal-head"><h3>资源嗅探</h3><button class="modal-x" data-close="sniffModal"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg></button></div>
     <div class="simple-list" id="sniffList"></div>
-    <div class="modal-foot">
-      <span class="hint">Chrome 装好扩展后，播放视频点角标即可上报到这里</span>
+    <div class="modal-foot" id="sniffFoot">
+      <span class="hint" id="sniffHint">共 0 条</span>
       <button class="ghost sm" id="btnClearSniff">清空列表</button>
     </div>
   </div>

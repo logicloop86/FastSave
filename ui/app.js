@@ -422,21 +422,53 @@ function renderStats() {
   if (s.dir) document.getElementById('setDir').textContent = shortPath(s.dir);
 }
 
+function emptyBlock(kind) {
+  if (kind === 'sniff') {
+    return `<div class="mini-empty">
+      <span class="me-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.6"/><circle cx="12" cy="12" r="1.6"/><path d="M12 12 17.4 6.6"/></svg></span>
+      <b>还没有嗅探到资源</b>
+      <p>在浏览器安装 FastSave 扩展后，打开视频页面点右上角的下载角标，视频地址就会出现在这里。</p>
+      <button class="ghost sm" data-act="copy-ext">复制扩展目录</button>
+    </div>`;
+  }
+  return `<div class="mini-empty">
+    <span class="me-ico"><svg viewBox="0 0 24 24"><path d="M4.6 7.4h14.8"/><path d="M9.4 7.4V5.6h5.2v1.8"/><path d="M6.8 7.4l.9 11.8h8.6l.9-11.8"/></svg></span>
+    <b>回收站是空的</b>
+    <p>在任务卡上点「✕ 移除」的任务会先放到这里，随时可以恢复；彻底删除后就不能找回了。</p>
+  </div>`;
+}
+
 function renderTrash() {
   const removed = state.tasks.filter(t => t.status === 'removed');
   const list = document.getElementById('trashList');
-  if (!removed.length) { list.innerHTML = '<div class="simple-empty">回收站是空的</div>'; return; }
+  const foot = document.getElementById('trashFoot');
+  const hint = document.getElementById('trashHint');
+  if (!removed.length) {
+    list.innerHTML = emptyBlock('trash');
+    if (foot) foot.classList.add('hidden');
+    return;
+  }
+  if (foot) foot.classList.remove('hidden');
+  if (hint) hint.textContent = `共 ${removed.length} 条 · 彻底删除后不可找回`;
   list.innerHTML = removed.map(t => `
     <div class="simple-row">
       <div class="info"><div class="t">${esc(t.name)}</div><div class="u">已移除 · ${bytes(t.total || t.done)}</div></div>
-      <button class="icon-btn" data-act="restore" data-id="${t.id}" title="恢复">${ICON.restore}</button>
+      <button class="icon-btn" data-act="restore" data-id="${t.id}" title="恢复到队列">${ICON.restore}</button>
       <button class="icon-btn danger" data-act="purge" data-id="${t.id}" title="彻底删除">${ICON.close}</button>
     </div>`).join('');
 }
 
 function renderSniff() {
   const list = document.getElementById('sniffList');
-  if (!state.sniff.length) { list.innerHTML = '<div class="simple-empty">还没有嗅探到资源</div>'; return; }
+  const foot = document.getElementById('sniffFoot');
+  const hint = document.getElementById('sniffHint');
+  if (!state.sniff.length) {
+    list.innerHTML = emptyBlock('sniff');
+    if (foot) foot.classList.add('hidden');
+    return;
+  }
+  if (foot) foot.classList.remove('hidden');
+  if (hint) hint.textContent = `共 ${state.sniff.length} 条 · 点「加入下载」即可入队`;
   list.innerHTML = state.sniff.map(s => `
     <div class="simple-row">
       <div class="info"><div class="t">${esc(s.title || s.url)}</div><div class="u">${esc(s.url)}</div></div>
@@ -697,6 +729,12 @@ function bindEvents() {
     } catch (er) { toast(String(er.message || er)); }
   });
   document.getElementById('sniffList').addEventListener('click', async e => {
+    const copy = e.target.closest('[data-act="copy-ext"]');
+    if (copy) {
+      try { await inv('copy_extension_path'); toast('扩展目录已复制并打开'); }
+      catch (er) { toast('打开扩展目录失败'); }
+      return;
+    }
     const b = e.target.closest('[data-act="sniff-add"]'); if (!b) return;
     try { await inv('add_sniff_task', { id: b.dataset.id }); closeAllModals(); refresh(); }
     catch (er) { toast(String(er.message || er)); }

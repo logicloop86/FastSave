@@ -577,6 +577,15 @@ body.win .topbar { padding-left: 16px; }
 .simple-row .u { margin-top: 1px; font-size: 10.5px; color: #8a97a9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .simple-row .icon-btn { width: 28px; height: 28px; }
 .simple-empty { padding: 18px 0; text-align: center; font-size: 11.5px; color: #8a97a9; }
+.mini-empty { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 20px 10px 16px; text-align: center; }
+.me-ico {
+  width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
+  background: #eef4fb; margin-bottom: 4px;
+}
+.me-ico svg { width: 19px; height: 19px; stroke: #7ba2c4; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.mini-empty b { font-size: 13px; color: #243244; }
+.mini-empty p { font-size: 11.5px; color: #7f8da0; line-height: 1.65; max-width: 340px; }
+.mini-empty .ghost { margin-top: 7px; }
 
 /* 剪贴板浮层 */
 .pop {
