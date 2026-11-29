@@ -787,10 +787,28 @@ function setPage(page) {
   if (page === 'trash') renderTrash();
   syncTabs();
 }
+function switchSetPane(name, remember) {
+  document.querySelectorAll('#setTabs .set-tab').forEach(t => {
+    const on = t.dataset.pane === name;
+    t.classList.toggle('on', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('#setModal .set-page').forEach(p => {
+    p.classList.toggle('on', p.dataset.page === name);
+  });
+  if (remember !== false) { try { localStorage.setItem('fs_set_pane', name); } catch { } }
+}
+
 function openModal(id) {
   closeClipPop();
   document.getElementById(id).classList.remove('hidden');
-  if (id === 'setModal') { fillSettings(); loadToolVersions(); }
+  if (id === 'setModal') {
+    fillSettings();
+    loadToolVersions();
+    let last = 'dl';
+    try { last = localStorage.getItem('fs_set_pane') || 'dl'; } catch { }
+    switchSetPane(last, false);
+  }
   syncTabs();
 }
 function closeAllModals() {
@@ -1061,6 +1079,23 @@ function bindEvents() {
   document.getElementById('btnSetDir').addEventListener('click', changeDir);
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
+  const setTabs = document.getElementById('setTabs');
+  if (setTabs) {
+    setTabs.addEventListener('click', e => {
+      const b = e.target.closest('.set-tab');
+      if (b) switchSetPane(b.dataset.pane);
+    });
+    // 竖向导航：上下键切换分类，鼠标之外也能用
+    setTabs.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      const tabs = [...setTabs.querySelectorAll('.set-tab')];
+      const i = tabs.indexOf(document.activeElement);
+      const next = tabs[(i + (e.key === 'ArrowDown' ? 1 : tabs.length - 1)) % tabs.length];
+      next.focus();
+      switchSetPane(next.dataset.pane);
+    });
+  }
   const updY = document.getElementById('btnUpdYtdlp');
   if (updY) updY.addEventListener('click', () => updateYtdlp(updY));
   document.getElementById('btnQuit').addEventListener('click', () => inv('quit_app').catch(() => { }));
@@ -1285,6 +1320,7 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
 
 
 

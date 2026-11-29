@@ -906,3 +906,40 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 .tool-msg.bad { background: #fdf2f2; border-color: #f6dada; color: #a63a3a; }
 .tool-msg.hidden { display: none; }
 
+
+/* ===== 设置页：左分类导航 + 右单页内容（不靠滚轮翻长列表） ===== */
+.set-card { width: 620px; }
+.set-pane { display: flex; gap: 14px; min-height: 336px; }
+.set-nav {
+  width: 104px; flex: 0 0 104px; padding-right: 10px;
+  display: flex; flex-direction: column; gap: 2px;
+  border-right: 1px solid var(--line-soft);
+}
+.set-tab {
+  height: 32px; padding: 0 10px; border-radius: 7px;
+  text-align: left; font-size: 12px; color: #55677d;
+  border: 0; background: transparent;
+}
+.set-tab:hover { background: #f4f8fd; color: #1a4b78; }
+.set-tab.on { background: #eaf3fd; color: #0d6fb9; font-weight: 600; box-shadow: inset 2px 0 0 #0d6fb9; }
+.set-tab:focus-visible { outline: 2px solid #8dc6e9; outline-offset: 1px; }
+.set-body { flex: 1 1 auto; min-width: 0; }
+.set-page { display: none; }
+.set-page.on { display: block; }
+.set-page-note { margin: 0 0 8px; font-size: 11px; line-height: 1.55; color: #8b98aa; }
+.set-page .set-row { padding: 9px 0; }
+
+/* 窄窗口 / 高缩放下不挤字：行内控件挤不下就换行，说明列不被压成竖排 */
+.set-card { width: min(620px, 100%); }
+.set-row { flex-wrap: wrap; row-gap: 8px; }
+.lab { flex: 1 1 190px; }
+.set-row-col { border-bottom: 0; padding-bottom: 2px; }
+.seg-wide {
+  display: flex; gap: 3px; width: 100%; margin: 0 0 10px;
+  padding: 3px; background: #f2f6fb; border: 1px solid #e6eef7; border-radius: 9px;
+}
+.seg-wide .seg-btn { flex: 1 1 0; height: 30px; padding: 0 8px; font-size: 12px; }
+
+/* 弹窗宽度用视口计算，避免 grid 列宽被内容撑开导致窄窗口下溢出 */
+.modal { grid-template-columns: minmax(0, 1fr); }
+.set-card { width: min(620px, calc(100vw - 40px)); }
