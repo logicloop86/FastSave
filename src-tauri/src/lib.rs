@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 mod platform;
 
@@ -89,6 +89,25 @@ pub struct Settings {
     pub limit: f64, // MB/s，0 为不限
     #[serde(default = "default_threads")]
     pub threads: u32, // 每个任务的切片（并发连接）数
+    /// 关闭窗口时不退出，收进托盘继续下载
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// 最小化时也收进托盘
+    #[serde(default)]
+    pub min_to_tray: bool,
+    /// 开机自动启动
+    #[serde(default)]
+    pub autostart: bool,
+    /// 启动后直接待在托盘，不弹主窗口
+    #[serde(default)]
+    pub start_hidden: bool,
+    /// 接管 magnet: 磁力链接（系统里双击磁力链直接丢进本软件）
+    #[serde(default)]
+    pub magnet_handler: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_threads() -> u32 {
@@ -97,7 +116,17 @@ fn default_threads() -> u32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { dir: String::new(), concurrency: 3, limit: 0.0, threads: 8 }
+        Settings {
+            dir: String::new(),
+            concurrency: 3,
+            limit: 0.0,
+            threads: 8,
+            close_to_tray: true,
+            min_to_tray: false,
+            autostart: false,
+            start_hidden: false,
+            magnet_handler: false,
+        }
     }
 }
 
@@ -134,6 +163,8 @@ pub struct Engine {
     pub limiter: Arc<Limiter>,
     /// 上次把进度落盘的时间（断点续传：掉电/崩溃后最多丢几秒进度）
     pub last_save: Mutex<Option<Instant>>,
+    /// 由第二个实例 / magnet 协议转发过来的链接，等前端取走
+    pub pending_url: Mutex<Option<String>>,
 }
 
 impl Engine {
@@ -2021,6 +2052,11 @@ async fn set_settings(
     concurrency: Option<u32>,
     limit: Option<f64>,
     threads: Option<u32>,
+    close_to_tray: Option<bool>,
+    min_to_tray: Option<bool>,
+    autostart: Option<bool>,
+    start_hidden: Option<bool>,
+    magnet_handler: Option<bool>,
 ) -> Result<Settings, String> {
     {
         let mut s = state.settings.lock().unwrap();
@@ -2040,6 +2076,30 @@ async fn set_settings(
         if let Some(t) = threads {
             s.threads = t.clamp(1, 16);
         }
+        if let Some(v) = close_to_tray {
+            s.close_to_tray = v;
+        }
+        if let Some(v) = min_to_tray {
+            s.min_to_tray = v;
+        }
+        if let Some(v) = autostart {
+            s.autostart = v;
+        }
+        if let Some(v) = start_hidden {
+            s.start_hidden = v;
+        }
+        if let Some(v) = magnet_handler {
+            s.magnet_handler = v;
+        }
+    }
+    // 系统侧登记：只在对应开关被改动时才去碰注册表，避免每次存设置都写一遍
+    if autostart.is_some() {
+        let on = state.settings.lock().unwrap().autostart;
+        apply_autostart(on);
+    }
+    if magnet_handler.is_some() {
+        let on = state.settings.lock().unwrap().magnet_handler;
+        apply_magnet_handler(on);
     }
     {
         let s = state.settings.lock().unwrap().clone();
@@ -2280,21 +2340,151 @@ fn start_sniff_server(engine: Arc<Engine>) {
 
 /* ============================ 入口 ============================ */
 
-static INSTANCE_LOCK: std::sync::OnceLock<std::net::TcpListener> = std::sync::OnceLock::new();
+static INSTANCE_LOCK: std::sync::OnceLock<Mutex<Option<std::net::TcpListener>>> = std::sync::OnceLock::new();
+
+/// 命令行里带的“下载链接”：open-with / 默认磁力链接 / 拖到 exe 上都会走这里
+fn external_arg() -> Option<String> {
+    std::env::args().skip(1).find(|a| {
+        let l = a.trim().to_ascii_lowercase();
+        l.starts_with("http://") || l.starts_with("https://") || l.starts_with("magnet:") || l.ends_with(".torrent")
+    })
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// 第二个实例：把链接（若有）交给正在跑的那个，然后自己退出
+fn forward_to_running(url: Option<&str>) {
+    if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", 17899)) {
+        let body = url.unwrap_or("");
+        let head = format!(
+            "POST /open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.write_all(body.as_bytes());
+        let _ = s.flush();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+    }
+}
+
+/// 监听 17899：接收第二个实例转发来的链接 / “把窗口拿出来”
+fn start_instance_server(app: AppHandle) {
+    let listener = INSTANCE_LOCK
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.take());
+    let Some(listener) = listener else { return };
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+            if !body.is_empty() {
+                if let Some(eng) = app.try_state::<Arc<Engine>>() {
+                    *eng.pending_url.lock().unwrap() = Some(body.clone());
+                }
+                let _ = app.emit("fs-external", body.clone());
+            }
+            show_main_window(&app);
+            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+}
+
+/* ---------------- 开机自启 / 磁力链接接管 ---------------- */
+
+#[cfg(target_os = "windows")]
+fn apply_autostart(enable: bool) {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enable {
+        if let Ok(exe) = std::env::current_exe() {
+            let val = format!("\"{}\" --hidden", exe.display());
+            let _ = platform::hide_console(Command::new("reg").args([
+                "add", key, "/v", "FastSave", "/t", "REG_SZ", "/d", &val, "/f",
+            ]))
+            .output();
+        }
+    } else {
+        let _ = platform::hide_console(Command::new("reg").args([
+            "delete", key, "/v", "FastSave", "/f",
+        ]))
+        .output();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_autostart(_enable: bool) {}
+
+#[cfg(target_os = "windows")]
+fn apply_magnet_handler(enable: bool) {
+    let base = r"HKCU\Software\Classes\magnet";
+    if enable {
+        let _ = platform::hide_console(Command::new("reg").args([
+            "add", base, "/ve", "/t", "REG_SZ", "/d", "URL:Magnet link", "/f",
+        ]))
+        .output();
+        let _ = platform::hide_console(Command::new("reg").args([
+            "add", base, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f",
+        ]))
+        .output();
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\" \"%1\"", exe.display());
+            let open_cmd = format!(r"{base}\shell\open\command");
+            let _ = platform::hide_console(Command::new("reg").args([
+                "add", &open_cmd, "/ve", "/t", "REG_SZ", "/d", &cmd, "/f",
+            ]))
+            .output();
+        }
+    } else {
+        let _ = platform::hide_console(Command::new("reg").args(["delete", base, "/f"]))
+            .output();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_magnet_handler(_enable: bool) {}
+
+#[tauri::command]
+fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn take_pending_url(state: State<'_, Arc<Engine>>) -> Option<String> {
+    state.pending_url.lock().unwrap().take()
+}
+
+/// 真正退出（托盘“退出”、close_to_tray 关闭时用）
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
 
 pub fn run() {
+    let incoming_url = external_arg();
     // 单实例锁：17899 端口被占用说明已有实例在跑
     match std::net::TcpListener::bind(("127.0.0.1", 17899)) {
         Ok(l) => {
-            let _ = INSTANCE_LOCK.set(l);
+            let _ = INSTANCE_LOCK.set(Mutex::new(Some(l)));
         }
         Err(_) => {
-            eprintln!("FastSave 已在运行，忽略本次启动");
+            forward_to_running(incoming_url.as_deref());
             return;
         }
     }
+    let incoming = incoming_url.clone();
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
             fs::create_dir_all(&data_dir).ok();
@@ -2403,6 +2593,7 @@ pub fn run() {
                 ))),
                 limiter: Arc::new(Limiter::new()),
                 last_save: Mutex::new(None),
+                pending_url: Mutex::new(None),
             });
             engine.limiter.set_mbps(engine.settings.lock().unwrap().limit);
 
@@ -2416,6 +2607,63 @@ pub fn run() {
             }
             app.manage(engine.clone());
             start_sniff_server(engine.clone());
+            start_instance_server(app.handle().clone());
+
+            // 第二个实例 / magnet 转发过来的链接先放在这里，等前端加载完取走
+            if let Some(u) = incoming.clone() {
+                *engine.pending_url.lock().unwrap() = Some(u);
+            }
+
+            /* ---------- 托盘：显示 / 全部开始 / 全部暂停 / 退出 ---------- */
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                let start_i = MenuItem::with_id(app, "start", "全部开始", true, None::<&str>)?;
+                let pause_i = MenuItem::with_id(app, "pause", "全部暂停", true, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let quit_i = MenuItem::with_id(app, "quit", "退出 FastSave", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_i, &start_i, &pause_i, &sep, &quit_i])?;
+                let mut tb = TrayIconBuilder::with_id("fastsave-tray")
+                    .tooltip("FastSave · 后台下载中")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, ev| match ev.id().as_ref() {
+                        "show" => show_main_window(app),
+                        "start" => {
+                            let _ = app.emit("fs-tray", "start");
+                            show_main_window(app);
+                        }
+                        "pause" => {
+                            let _ = app.emit("fs-tray", "pause");
+                            show_main_window(app);
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, ev| {
+                        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                            show_main_window(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tb = tb.icon(icon);
+                }
+                tb.build(app)?;
+            }
+
+            // 开机自启 / 用户选了“启动后待在托盘”：不弹主窗口
+            let start_hidden = std::env::args().any(|a| a == "--hidden")
+                || engine.settings.lock().unwrap().start_hidden;
+            if let Some(w) = app.get_webview_window("main") {
+                if start_hidden {
+                    let _ = w.hide();
+                } else {
+                    // 窗口按 visible:false 创建，这里显式亮出来，避免静默启动时闪一下
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
 
             let eng = engine.clone();
             tauri::async_runtime::spawn(async move {
@@ -2459,11 +2707,58 @@ pub fn run() {
             get_settings,
             set_settings,
             copy_extension_path,
-            toggle_maximize
+            toggle_maximize,
+            hide_to_tray,
+            take_pending_url,
+            quit_app
         ])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let close_to_tray = app
+                        .try_state::<Arc<Engine>>()
+                        .map(|s| s.settings.lock().unwrap().close_to_tray)
+                        .unwrap_or(false);
+                    if close_to_tray {
+                        // 关窗不退出：收进托盘，下载继续跑
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                tauri::WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        let min_to_tray = app
+                            .try_state::<Arc<Engine>>()
+                            .map(|s| s.settings.lock().unwrap().min_to_tray)
+                            .unwrap_or(false);
+                        if min_to_tray {
+                            let _ = window.hide();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building FastSave")
         .run(|app, event| {
+            if let RunEvent::Ready = event {
+                // 静默启动：窗口已由 tao 显示出来，Ready 之后再收进托盘，避免一闪
+                let hidden = std::env::args().any(|a| a == "--hidden")
+                    || app
+                        .try_state::<Arc<Engine>>()
+                        .map(|s| s.settings.lock().unwrap().start_hidden)
+                        .unwrap_or(false);
+                if hidden {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.hide();
+                    }
+                }
+            }
             if let RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<Arc<Engine>>() {
                     if let Some(mut child) = state.aria.lock().unwrap().take() {

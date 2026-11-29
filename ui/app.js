@@ -329,6 +329,17 @@ function demoAnalyze(u) {
   return { ok: true, name, size: 0, fmt: ext || 'URL', kind, height: null, source: 'http', qualities: [], error: null };
 }
 
+/* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起）统一在这里落地 */
+function handleExternal(url) {
+  const u = (url || '').trim();
+  if (!u) return;
+  setPage('queue');
+  const input = document.getElementById('urlInput');
+  input.value = u;
+  toast(u.startsWith('magnet:') ? '收到磁力链接，正在解析' : '收到下载链接，正在解析');
+  analyze();
+}
+
 async function analyze() {
   const u = document.getElementById('urlInput').value.trim();
   if (!u) { focusUrl(); return; }
@@ -505,6 +516,21 @@ function fillSettings() {
   document.getElementById('setConcurrency').value = s.concurrency ?? 3;
   document.getElementById('setLimit').value = s.limit ?? 0;
   document.getElementById('setThreads').value = s.threads ?? 8;
+  const tg = (id, on) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.toggle('on', !!on);
+    el.setAttribute('aria-checked', on ? 'true' : 'false');
+  };
+  tg('setCloseTray', s.close_to_tray !== false);
+  tg('setMinTray', s.min_to_tray);
+  tg('setAutostart', s.autostart);
+  tg('setStartHidden', s.start_hidden);
+  tg('setMagnet', s.magnet_handler);
+}
+function toggleOf(id) {
+  const el = document.getElementById(id);
+  return !!(el && el.classList.contains('on'));
 }
 async function saveSettings(patch) {
   if (!TAURI) return;
@@ -592,8 +618,10 @@ function bindEvents() {
     if (!appWin) return;
     try {
       const act = b.dataset.win;
-      if (act === 'min') await appWin.minimize();
-      else if (act === 'max') await appWin.toggleMaximize();
+      if (act === 'min') {
+        if (state.settings && state.settings.min_to_tray) await inv('hide_to_tray');
+        else await appWin.minimize();
+      } else if (act === 'max') await appWin.toggleMaximize();
       else await appWin.close();
     } catch (err) { console.warn('window action failed', err); }
   }));
@@ -752,6 +780,53 @@ function bindEvents() {
   document.getElementById('btnSetDir').addEventListener('click', changeDir);
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
+  document.getElementById('btnQuit').addEventListener('click', () => inv('quit_app').catch(() => { }));
+
+  // 后台 / 开机启动开关：点一下即存，失败回滚
+  const SWITCH_KEY = {
+    setCloseTray: 'close_to_tray',
+    setMinTray: 'min_to_tray',
+    setAutostart: 'autostart',
+    setStartHidden: 'start_hidden',
+    setMagnet: 'magnet_handler',
+  };
+  Object.keys(SWITCH_KEY).forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', async () => {
+      const on = !el.classList.contains('on');
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-checked', on ? 'true' : 'false');
+      const key = SWITCH_KEY[id];
+      try {
+        state.settings = await inv('set_settings', Object.assign({
+          concurrency: +(document.getElementById('setConcurrency').value || 3),
+          limit: +(document.getElementById('setLimit').value || 0),
+          threads: +(document.getElementById('setThreads').value || 8),
+        }, { [key]: on }));
+      } catch (e) {
+        el.classList.toggle('on', !on);
+        el.setAttribute('aria-checked', !on ? 'true' : 'false');
+        toast('保存失败：' + (e.message || e));
+      }
+    });
+  });
+
+  // 托盘菜单动作 + 外部链接（第二个实例转发 / 磁力链接）
+  const evtApi = window.__TAURI__ && window.__TAURI__.event;
+  if (evtApi) {
+    evtApi.listen('fs-tray', async e => {
+      try {
+        if (e.payload === 'start') await inv('resume_all');
+        else if (e.payload === 'pause') await inv('pause_all');
+        refresh();
+      } catch (er) { toast(String(er.message || er)); }
+    });
+    evtApi.listen('fs-external', e => handleExternal(String(e.payload || '')));
+  }
+  if (TAURI) {
+    inv('take_pending_url').then(u => { if (u) handleExternal(u); }).catch(() => { });
+  }
 
   // 目录选择器
   document.getElementById('dirModal').addEventListener('click', e => {

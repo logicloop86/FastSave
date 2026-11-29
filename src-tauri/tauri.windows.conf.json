@@ -13,6 +13,7 @@
         "resizable": true,
         "decorations": false,
         "shadow": true,
+        "visible": false,
         "theme": "Light"
       }
     ]

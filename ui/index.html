@@ -250,11 +250,21 @@
       <div class="set-row"><label>同时下载数</label><div class="r"><input class="num" id="setConcurrency" type="number" min="1" max="8" /></div></div>
       <div class="set-row"><label>每任务线程（分片）数</label><div class="r"><input class="num" id="setThreads" type="number" min="1" max="16" /></div></div>
       <div class="set-row"><label>全局限速（MB/s，0 不限）</label><div class="r"><input class="num" id="setLimit" type="number" min="0" step="0.5" /></div></div>
+
+      <div class="set-sep">后台与开机启动</div>
+      <div class="set-row"><label>关闭窗口时留在托盘，下载继续</label><div class="r"><button class="switch on" id="setCloseTray" role="switch" aria-checked="true" aria-label="关闭窗口时留在托盘"></button></div></div>
+      <div class="set-row"><label>最小化时收进托盘</label><div class="r"><button class="switch" id="setMinTray" role="switch" aria-checked="false" aria-label="最小化时收进托盘"></button></div></div>
+      <div class="set-row"><label>开机自动启动</label><div class="r"><button class="switch" id="setAutostart" role="switch" aria-checked="false" aria-label="开机自动启动"></button></div></div>
+      <div class="set-row"><label>启动后直接待在托盘</label><div class="r"><button class="switch" id="setStartHidden" role="switch" aria-checked="false" aria-label="启动后直接待在托盘"></button></div></div>
+      <div class="set-row"><label>接管 magnet: 磁力链接</label><div class="r"><button class="switch" id="setMagnet" role="switch" aria-checked="false" aria-label="接管磁力链接"></button></div></div>
+      <div class="set-note">后台运行时照样接活：浏览器扩展嗅探到的资源、系统里双击的磁力链、拖到窗口或任务栏的下载链接，都会直接进本软件队列。</div>
+
+      <div class="set-sep">运行状态</div>
       <div class="set-row"><label>下载引擎 aria2c</label><div class="r"><span class="state" id="engineState">检测中</span></div></div>
       <div class="set-row"><label>解析内核 yt-dlp</label><div class="r"><span class="state" id="ytdlpState">检测中</span></div></div>
       <div class="set-row"><label>Chrome 嗅探扩展</label><div class="r"><button class="ghost sm" id="btnExtDir">复制扩展路径</button></div></div>
     </div>
-    <div class="modal-foot"><span class="hint">改完自动保存</span><button class="btn-primary" data-close="setModal">完成</button></div>
+    <div class="modal-foot"><button class="ghost sm" id="btnQuit">退出应用</button><span class="hint">改完自动保存</span><button class="btn-primary" data-close="setModal">完成</button></div>
   </div>
 </div>
 
