@@ -1016,3 +1016,9 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 /* 运行中的那一格给两倍宽，配扫光才看得出"这一格在动" */
 .seg.run { flex: 2 1 0; }
 .seg.ok { background: linear-gradient(180deg, #eafaf2, #dcf3e7); }
+
+/* 整行通栏的「添加并启动」：原来靠 flex stretch 撑高，换行后高度塌成 18px 一条，
+   文字被面板裁掉。这里给明确高度和上下呼吸位。 */
+.an-body .start { flex: 1 1 100%; height: 40px; margin-top: 2px; }
+/* 清晰度卡放宽一点：3 列更适合 4~7 个清晰度，且不会把 "WEBM · 4.98 MB" 截掉 */
+.q-list { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }

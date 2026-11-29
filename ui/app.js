@@ -77,6 +77,22 @@ function groupOf(t) {
   return 'doc';
 }
 
+/* 渲染缓存：列表只改变化的行，避免每秒把整页 innerHTML 重造一遍 */
+let taskNodes = new Map();
+let taskOrderKey = '';
+let refreshInFlight = false;
+let lastRefreshAt = 0;
+let lastSniffSig = '';
+let lastTrashSig = '';
+const DIR_RENDER_LIMIT = 120;
+
+function setText(id, v) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const s = String(v);
+  if (el.textContent !== s) el.textContent = s;
+}
+
 const ICON = {
   video: '<svg viewBox="0 0 24 24"><rect x="3" y="5.4" width="13" height="13.2" rx="2.4"/><path d="m16 11.2 4.2-2.6v6.8L16 12.8"/></svg>',
   audio: '<svg viewBox="0 0 24 24"><path d="M9.4 17.6V7.2l8-1.6v8.6"/><circle cx="6.8" cy="17.8" r="2.6"/><circle cx="14.8" cy="14.2" r="2.6"/></svg>',
@@ -124,24 +140,51 @@ function segBar(t) {
       label: cells.some(c => c.cls === 'run') ? '并行下载:' : '分片进度:',
       bar: `<div class="seg-wrap">${nums}<div class="p-bar">${cells.map(c => `<span class="seg ${c.cls}" title="${c.tip}"><i style="width:${c.inner.toFixed(1)}%"></i></span>`).join('')}</div></div>`,
       pct: p,
+      cells,
     };
   }
   return {
     label: t.status === 'done' ? '单线程完成:' : '单线程:',
     bar: `<div class="single-bar ${t.status === 'done' ? 'done' : t.status === 'error' ? 'err' : ''}"><i style="width:${p}%"></i></div>`,
     pct: p,
+    single: true,
   };
 }
 
-function taskHTML(t) {
+function progHTML(t) {
   const bar = segBar(t);
+  return `<span class="p-label">${ICON.grid} ${bar.label}</span>${bar.bar}<span class="p-pct">${bar.pct.toFixed(0)}%</span>`;
+}
+
+function taskMetaHTML(t) {
+  const active = t.status === 'active';
+  const done = t.status === 'done';
+  const err = t.status === 'error';
+  const remain = Math.max(0, (t.total || 0) - (t.done || 0));
+  const host = hostOf(t.url);
+  const meta = [];
+  if (active) meta.push(`<span>${speed(t.speed)}</span>`);
+  if (done) meta.push(`<span>${bytes(t.total || t.done)}</span>`);
+  else meta.push(`<span>已载 <b>${bytes(t.done)}</b> / ${bytes(t.total)}</span>`);
+  if (active) meta.push(`<span>剩余 00:${esc(eta(remain, t.speed))}</span>`);
+  if (host) meta.push(`<span>源: ${esc(host)}</span>`);
+  if (err && t.error) meta.push(`<span style="color:#d92d20">${esc(t.error)}</span>`);
+  return meta.join('');
+}
+
+/** 决定整行必须重造的结构字段；进度、速度这些高频字段不算，留给原地更新 */
+function taskBaseSig(t) {
+  return [
+    t.status, t.source, t.kind, t.name, t.url, t.thumb, t.res,
+    (t.segments || []).length, t.error || '',
+  ].join('\u0001');
+}
+
+function taskHTML(t) {
   const done = t.status === 'done';
   const paused = t.status === 'paused';
   const err = t.status === 'error';
-  const active = t.status === 'active';
   const waiting = t.status === 'waiting' || t.status === 'merging';
-  const remain = Math.max(0, (t.total || 0) - (t.done || 0));
-  const host = hostOf(t.url);
   const tags = [];
   if (done) tags.push('<span class="tag ok">100% 下载完毕</span>');
   if (err) tags.push('<span class="tag err">下载失败</span>');
@@ -153,13 +196,7 @@ function taskHTML(t) {
     else if (t.source === 'aria') tags.push('<span class="tag warn">直链轮番重试</span>');
   }
 
-  const meta = [];
-  if (active) meta.push(`<span>${speed(t.speed)}</span>`);
-  if (done) meta.push(`<span>${bytes(t.total || t.done)}</span>`);
-  else meta.push(`<span>已载 <b>${bytes(t.done)}</b> / ${bytes(t.total)}</span>`);
-  if (active) meta.push(`<span>剩余 00:${esc(eta(remain, t.speed))}</span>`);
-  if (host) meta.push(`<span>源: ${esc(host)}</span>`);
-  if (err && t.error) meta.push(`<span style="color:#d92d20">${esc(t.error)}</span>`);
+  const meta = taskMetaHTML(t);
 
   const thumb = t.thumb
     ? `<div class="thumb"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(t.res)}</span>` : ''}</div>`
@@ -176,12 +213,8 @@ function taskHTML(t) {
         <span class="t-name" title="${esc(t.name)}">${esc(t.name || '未命名任务')}</span>
         ${tags.join('')}
       </div>
-      <div class="t-meta">${meta.join('')}</div>
-      <div class="t-prog">
-        <span class="p-label">${ICON.grid} ${bar.label}</span>
-        ${bar.bar}
-        <span class="p-pct">${bar.pct.toFixed(0)}%</span>
-      </div>
+      <div class="t-meta">${meta}</div>
+      <div class="t-prog">${progHTML(t)}</div>
     </div>
     <div class="t-actions">
       ${play}
@@ -191,6 +224,78 @@ function taskHTML(t) {
       <button class="icon-btn danger" data-act="remove" data-id="${t.id}" title="移除任务（进回收站）" data-tip="移除">${ICON.close}</button>
     </div>
   </div>`;
+}
+
+function paintTaskList(list, visible) {
+  list.innerHTML = visible.map(taskHTML).join('');
+  taskNodes = new Map();
+  visible.forEach((t, i) => {
+    const n = list.children[i];
+    if (!n) return;
+    n.dataset.sig = taskBaseSig(t);
+    taskNodes.set(t.id, n);
+  });
+  taskOrderKey = visible.map(t => t.id).join('\u0001');
+}
+
+/** 原地刷新一行：只动速度、百分比、分片宽度，不重建按钮和图片 */
+function patchTaskNode(node, t) {
+  const sig = taskBaseSig(t);
+  if (node.dataset.sig !== sig) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = taskHTML(t).trim();
+    const next = wrap.firstElementChild;
+    if (!next) return node;
+    next.dataset.sig = sig;
+    node.replaceWith(next);
+    taskNodes.set(t.id, next);
+    return next;
+  }
+
+  const metaEl = node.querySelector('.t-meta');
+  const meta = taskMetaHTML(t);
+  if (metaEl && metaEl.innerHTML !== meta) metaEl.innerHTML = meta;
+
+  const prog = node.querySelector('.t-prog');
+  if (!prog) return node;
+  const bar = segBar(t);
+  const labelEl = prog.querySelector('.p-label');
+  if (labelEl && labelEl.dataset.label !== bar.label) {
+    labelEl.dataset.label = bar.label;
+    labelEl.innerHTML = `${ICON.grid} ${bar.label}`;
+  }
+  const pctEl = prog.querySelector('.p-pct');
+  const pctTxt = `${bar.pct.toFixed(0)}%`;
+  if (pctEl && pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
+
+  if (bar.cells) {
+    const barEl = prog.querySelector('.p-bar');
+    if (!barEl || barEl.children.length !== bar.cells.length) {
+      prog.innerHTML = progHTML(t);
+      return node;
+    }
+    bar.cells.forEach((c, i) => {
+      const seg = barEl.children[i];
+      const cls = `seg ${c.cls}`;
+      if (seg.className !== cls) seg.className = cls;
+      if (seg.title !== c.tip) seg.title = c.tip;
+      const fill = seg.firstElementChild;
+      const w = c.inner.toFixed(1) + '%';
+      if (fill && fill.style.width !== w) fill.style.width = w;
+    });
+  } else {
+    const single = prog.querySelector('.single-bar');
+    if (!single) {
+      prog.innerHTML = progHTML(t);
+      return node;
+    }
+    const cls = 'single-bar' + (t.status === 'done' ? ' done' : t.status === 'error' ? ' err' : '');
+    if (single.className !== cls) single.className = cls;
+    const fill = single.firstElementChild;
+    const w = bar.pct + '%';
+    if (fill && fill.style.width !== w) fill.style.width = w;
+  }
+  return node;
 }
 
 function liveTasks() { return state.tasks.filter(t => t.status !== 'removed'); }
@@ -209,20 +314,26 @@ function filteredTasks() {
 
 function renderCounts() {
   const live = liveTasks();
-  const down = live.filter(t => ['active', 'waiting', 'merging', 'paused'].includes(t.status)).length;
-  const done = live.filter(t => t.status === 'done').length;
-  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-  set('cntAll', live.length);
-  set('cntDone', done);
-  set('cntSniff', state.sniff.length);
-  set('cntTrash', state.tasks.filter(t => t.status === 'removed').length);
-  set('tabSniff', state.sniff.length);
-  set('cntVideo', live.filter(t => groupOf(t) === 'video').length);
-  set('cntAudio', live.filter(t => groupOf(t) === 'audio').length);
-  set('cntDoc', live.filter(t => groupOf(t) === 'doc').length);
-  set('qtAll', live.length);
-  set('qtDown', down);
-  set('qtDone', done);
+  let down = 0, done = 0, video = 0, audio = 0, doc = 0;
+  for (const t of live) {
+    if (['active', 'waiting', 'merging', 'paused'].includes(t.status)) down++;
+    else if (t.status === 'done') done++;
+    const g = groupOf(t);
+    if (g === 'video') video++; else if (g === 'audio') audio++; else doc++;
+  }
+  let trash = 0;
+  for (const t of state.tasks) if (t.status === 'removed') trash++;
+  setText('cntAll', live.length);
+  setText('cntDone', done);
+  setText('cntSniff', state.sniff.length);
+  setText('cntTrash', trash);
+  setText('tabSniff', state.sniff.length);
+  setText('cntVideo', video);
+  setText('cntAudio', audio);
+  setText('cntDoc', doc);
+  setText('qtAll', live.length);
+  setText('qtDown', down);
+  setText('qtDone', done);
 
   document.querySelectorAll('#qTabs .qtab').forEach(el => {
     el.classList.toggle('active', el.dataset.qview === (state.view === 'all' ? 'all' : state.view));
@@ -238,27 +349,31 @@ function renderCounts() {
 /* 按钮可用性：没内容可作用时退成“不可用”，并在 tooltip 里说明原因 */
 function syncActions(live) {
   const list = live || liveTasks();
-  const canStart = list.some(t => ['paused', 'error'].includes(t.status));
-  const canPause = list.some(t => t.status === 'active');
-  const canClear = list.some(t => t.status === 'done');
+  let canStart = false, canPause = false, canClear = false;
+  for (const t of list) {
+    if (t.status === 'paused' || t.status === 'error') canStart = true;
+    if (t.status === 'active') canPause = true;
+    if (t.status === 'done') canClear = true;
+  }
   const input = document.getElementById('urlInput');
   const canParse = !!(input && input.value.trim());
   const setDis = (id, dis, tip) => {
     const b = document.getElementById(id);
     if (!b) return;
-    b.disabled = dis;
-    if (tip) b.title = tip;
-    b.setAttribute('data-tip', tip || b.getAttribute('data-tip') || '');
+    if (b.disabled !== dis) b.disabled = dis;
+    if (tip && b.title !== tip) b.title = tip;
+    const dt = tip || b.getAttribute('data-tip') || '';
+    if (b.getAttribute('data-tip') !== dt) b.setAttribute('data-tip', dt);
   };
   setDis('btnResumeAll', !canStart, canStart ? '继续所有暂停的任务' : '暂时没有可继续的任务');
   setDis('btnPauseAll', !canPause, canPause ? '暂停所有进行中的任务' : '没有正在下载的任务');
   setDis('btnClearDone', !canClear, canClear ? '清空已完成记录' : '还没有已完成的记录');
   const pb = document.getElementById('btnParse');
   if (pb && !parsing) {
-    pb.disabled = !canParse;
+    if (pb.disabled !== !canParse) pb.disabled = !canParse;
     const tip = canParse ? '解析链接（回车同效）' : '先输入或粘贴链接';
-    pb.title = tip;
-    pb.setAttribute('data-tip', tip);
+    if (pb.title !== tip) pb.title = tip;
+    if (pb.getAttribute('data-tip') !== tip) pb.setAttribute('data-tip', tip);
   }
 }
 function renderTasks() {
@@ -268,6 +383,8 @@ function renderTasks() {
   const filtering = state.view !== 'all' || state.kinds.size || state.query;
   if (!items.length) {
     list.innerHTML = '';
+    taskNodes.clear();
+    taskOrderKey = '';
     empty.classList.add('show');
     empty.querySelector('.empty-title').textContent = liveTasks().length ? (state.query ? '没有匹配的任务' : '这个视图里没有任务') : '还没有任务';
     empty.querySelector('.empty-sub').textContent = liveTasks().length
@@ -275,7 +392,19 @@ function renderTasks() {
       : '粘贴链接后回车，或点「解析」开始；下载中可以随时暂停';
   } else {
     empty.classList.remove('show');
-    list.innerHTML = items.slice(0, state.limit).map(taskHTML).join('');
+    const visible = items.slice(0, state.limit);
+    const key = visible.map(t => t.id).join('\u0001');
+    const nodesOk = key === taskOrderKey && list.childElementCount === visible.length &&
+      visible.every(t => {
+        const n = taskNodes.get(t.id);
+        return n && n.isConnected;
+      });
+    if (nodesOk) {
+      // 同一批任务、同一顺序：只刷进度，不再重建 40 张卡
+      visible.forEach(t => patchTaskNode(taskNodes.get(t.id), t));
+    } else {
+      paintTaskList(list, visible);
+    }
   }
   const fb = document.getElementById('filterBar');
   if (filtering) {
@@ -437,40 +566,59 @@ function renderStats() {
   const s = state.stats || {};
   const live = liveTasks();
   let activeSegs = 0;
-  live.forEach(t => { if (t.status === 'active') activeSegs += Math.max(1, (t.segments || []).length); });
+  for (const t of live) if (t.status === 'active') activeSegs += Math.max(1, (t.segments || []).length);
 
-  document.getElementById('statDown').textContent = speed(s.downloadSpeed || 0);
-  document.getElementById('statThreads').textContent = activeSegs;
+  setText('statDown', speed(s.downloadSpeed || 0));
+  setText('statThreads', activeSegs);
   const diskEl = document.getElementById('statDisk');
-  diskEl.textContent = s.dir || '--';
-  diskEl.title = s.dir || '';
-  document.getElementById('statFree').textContent = s.freeSpace ? bytes(s.freeSpace) : '--';
+  if (diskEl) {
+    const dir = s.dir || '--';
+    if (diskEl.textContent !== dir) diskEl.textContent = dir;
+    if (diskEl.title !== (s.dir || '')) diskEl.title = s.dir || '';
+  }
+  setText('statFree', s.freeSpace ? bytes(s.freeSpace) : '--');
 
   const pill = document.getElementById('enginePill');
   pill.classList.toggle('off', !s.engine);
-  pill.querySelector('b').textContent = s.engine ? '引擎已激活' : '引擎未连接';
+  const pillText = pill.querySelector('b');
+  if (pillText && pillText.textContent !== (s.engine ? '引擎已激活' : '引擎未连接')) {
+    pillText.textContent = s.engine ? '引擎已激活' : '引擎未连接';
+  }
 
   const th = (state.settings && state.settings.threads) || 8;
   const cc = (state.settings && state.settings.concurrency) || 3;
   const poolNow = Math.min(activeSegs, th * cc);
-  ['poolNow', 'poolNow2'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = poolNow; });
-  ['poolMax', 'poolMax2'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = th * cc; });
-  const segc = document.getElementById('segCount');
-  if (segc) segc.textContent = th;
+  setText('poolNow', poolNow);
+  setText('poolNow2', poolNow);
+  setText('poolMax', th * cc);
+  setText('poolMax2', th * cc);
+  setText('segCount', th);
 
   // 侧栏存储卡
   const total = s.totalSpace || 0, used = s.usedSpace || 0;
   const p = total ? Math.round((used / total) * 100) : 0;
-  document.getElementById('diskPct').textContent = total ? p + '%' : '--%';
-  document.getElementById('diskBar').style.width = (total ? p : 0) + '%';
-  document.getElementById('diskUsed').textContent = total ? bytes(used) : '--';
-  document.getElementById('diskTotal').textContent = total ? bytes(total) : '--';
+  setText('diskPct', total ? p + '%' : '--%');
+  const diskBar = document.getElementById('diskBar');
+  const diskW = (total ? p : 0) + '%';
+  if (diskBar && diskBar.style.width !== diskW) diskBar.style.width = diskW;
+  setText('diskUsed', total ? bytes(used) : '--');
+  setText('diskTotal', total ? bytes(total) : '--');
 
   const es = document.getElementById('engineState');
-  if (es) { es.textContent = s.engine ? '运行中' : '不可用'; es.className = 'state ' + (s.engine ? 'ok' : 'bad'); }
+  if (es) {
+    const txt = s.engine ? '运行中' : '不可用';
+    const cls = 'state ' + (s.engine ? 'ok' : 'bad');
+    if (es.textContent !== txt) es.textContent = txt;
+    if (es.className !== cls) es.className = cls;
+  }
   const ys = document.getElementById('ytdlpState');
-  if (ys) { ys.textContent = s.ytdlp ? '已安装' : '未安装'; ys.className = 'state ' + (s.ytdlp ? 'ok' : 'bad'); }
-  if (s.dir) document.getElementById('setDir').textContent = shortPath(s.dir);
+  if (ys) {
+    const txt = s.ytdlp ? '已安装' : '未安装';
+    const cls = 'state ' + (s.ytdlp ? 'ok' : 'bad');
+    if (ys.textContent !== txt) ys.textContent = txt;
+    if (ys.className !== cls) ys.className = cls;
+  }
+  if (s.dir) setText('setDir', shortPath(s.dir));
 }
 
 function emptyBlock(kind) {
@@ -838,6 +986,9 @@ function toast(msg) {
 
 async function refresh() {
   if (!TAURI) { renderTasks(); renderCounts(); renderStats(); return; }
+  if (refreshInFlight || document.hidden) return;
+  refreshInFlight = true;
+  lastRefreshAt = performance.now();
   try {
     const [tasks, stats, sniff] = await Promise.all([inv('list_tasks'), inv('stats'), inv('list_sniff')]);
     state.tasks = tasks || [];
@@ -846,9 +997,18 @@ async function refresh() {
     state.sniff = sniff || [];
     if (state.sniff.some(s => !prevIds.has(s.id))) state.sniffMuted = false;
     renderTasks(); renderCounts(); renderStats(); renderSniffBar();
-    if (state.page === 'trash') renderTrash();
-    if (state.page === 'sniff') renderSniff();
+
+    const sniffSig = state.sniff.map(s => `${s.id}\u0001${s.title || ''}\u0001${s.url || ''}`).join('\u0002');
+    if (state.page === 'sniff' && sniffSig !== lastSniffSig) renderSniff();
+    lastSniffSig = sniffSig;
+
+    if (state.page === 'trash') {
+      const trashSig = state.tasks.filter(t => t.status === 'removed').map(t => `${t.id}\u0001${t.name || ''}\u0001${t.total || 0}`).join('\u0002');
+      if (trashSig !== lastTrashSig) renderTrash();
+      lastTrashSig = trashSig;
+    }
   } catch (e) { console.warn('refresh failed', e); }
+  finally { refreshInFlight = false; }
 }
 
 /* ---------------- 全窗口拖动 ----------------
@@ -944,13 +1104,23 @@ function bindEvents() {
     state.view = b.dataset.qview;
     renderTasks(); renderCounts();
   });
-  // 全局搜索
+  // 全局搜索：输入防抖，避免每敲一个字就把过滤后的列表重排一次
   const search = document.getElementById('globalSearch');
-  search.addEventListener('input', () => { state.query = search.value.trim(); renderTasks(); });
+  let searchTimer = null;
+  search.addEventListener('input', () => {
+    const v = search.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (state.query === v) return;
+      state.query = v;
+      renderTasks();
+    }, 140);
+  });
   search.addEventListener('keydown', e => {
     if (e.key !== 'Enter') return;
     const q = search.value.trim();
     if (/^(https?:\/\/|magnet:)/.test(q)) {
+      clearTimeout(searchTimer);
       document.getElementById('urlInput').value = q;
       search.value = '';
       state.query = '';
@@ -1177,6 +1347,11 @@ function bindEvents() {
 
   // 目录选择器
   document.getElementById('dirModal').addEventListener('click', e => {
+    if (e.target.closest('[data-dir-more]')) {
+      state.dirShown = (state.dirShown || DIR_RENDER_LIMIT) + DIR_RENDER_LIMIT;
+      renderDirBrowse();
+      return;
+    }
     const b = e.target.closest('[data-dir]');
     if (b) loadDir(b.dataset.dir);
   });
@@ -1275,8 +1450,13 @@ function renderDirBrowse() {
     .map(c => `<button class="dir-chip" data-dir="${esc(c.path)}">${FOLDER_ICO}${esc(c.name)}</button>`)
     .join('');
   const list = document.getElementById('dirList');
-  list.innerHTML = (d.dirs && d.dirs.length)
-    ? d.dirs.map(x => `<div class="dir-row" data-dir="${esc(x.path)}">${FOLDER_ICO}<span>${esc(x.name)}</span></div>`).join('')
+  const dirs = d.dirs || [];
+  const showN = state.dirShown || DIR_RENDER_LIMIT;
+  list.innerHTML = dirs.length
+    ? dirs.slice(0, showN).map(x => `<div class="dir-row" data-dir="${esc(x.path)}">${FOLDER_ICO}<span>${esc(x.name)}</span></div>`).join('')
+      + (dirs.length > showN
+        ? `<button class="ghost sm" data-dir-more="1" style="margin:10px auto 0">再显示 ${Math.min(DIR_RENDER_LIMIT, dirs.length - showN)} 个（共 ${dirs.length} 个）</button>`
+        : '')
     : `<div class="mini-empty slim"><b>这里没有子文件夹</b><p>可以直接点右下角「选择此目录」，或点上方任意一级返回。</p></div>`;
   const pEl = document.getElementById('dirPath');
   pEl.textContent = d.path;
@@ -1300,6 +1480,7 @@ async function loadDir(p) {
     } else {
       state.dirBrowse = await inv('list_dirs', { path: p || null });
     }
+    state.dirShown = DIR_RENDER_LIMIT;
     renderDirBrowse();
   } catch (e) { toast('无法读取该目录'); }
 }
@@ -1325,7 +1506,16 @@ async function boot() {
   } else {
     await loadSettings();
     await refresh();
-    setInterval(refresh, 1000);
+    // 有任务在动时 1s 刷一次；空闲时降到 3s，避免空转把 IPC 和 DOM 都叫醒
+    setInterval(() => {
+      if (document.hidden) return;
+      const busy = state.tasks.some(t => ['active', 'waiting', 'merging'].includes(t.status));
+      if (!busy && performance.now() - lastRefreshAt < 2800) return;
+      refresh();
+    }, 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
   setTimeout(() => checkUpdate(false), 4500);
   }
 }
