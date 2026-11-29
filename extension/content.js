@@ -1,6 +1,6 @@
 (function () {
-  const ENDPOINT = 'http://127.0.0.1:17890/sniff';
-  const TOKEN = 'fastsave-local';
+  // 统一交给后台 service worker 去发本地请求：扩展页面不受页面 CORS / https→http 混内容限制，
+  // 而且 17899 是主程序的单实例端口，能把窗口弹到前台并直接开始下载。
   const attached = new WeakSet();
   const shadowRoots = new Set();
 
@@ -41,17 +41,14 @@
   async function send(video) {
     try {
       const media = await bestMedia();
-      const res = await fetch(ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-DL-Token': TOKEN },
-        body: JSON.stringify({
-          pageUrl: location.href,
-          src: (media && media.url) || (video ? pickSource(video) : ''),
-          title: document.title,
-        }),
+      const r = await chrome.runtime.sendMessage({
+        type: 'grab',
+        pageUrl: location.href,
+        src: (media && media.url) || (video ? pickSource(video) : ''),
+        title: document.title,
       });
-      const j = await res.json();
-      toast(j.ok ? '已交给 FastSave 下载' : ('失败：' + (j.error || '未知错误')));
+      if (r && r.ok) toast('已交给 FastSave，正在解析并下载');
+      else toast('失败：' + ((r && r.error) || '连不上 FastSave，先把程序打开'));
     } catch (e) {
       toast('连不上 FastSave，先把程序打开');
     }

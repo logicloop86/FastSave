@@ -2534,6 +2534,13 @@ fn forward_to_running(url: Option<&str>) {
     }
 }
 
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
 /// 监听 17899：接收第二个实例转发来的链接 / “把窗口拿出来”
 fn start_instance_server(app: AppHandle) {
     let listener = INSTANCE_LOCK
@@ -2544,10 +2551,89 @@ fn start_instance_server(app: AppHandle) {
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut s) = conn else { continue };
-            let mut buf = vec![0u8; 8192];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            // 请求体可能超过一次 read 的量（浏览器扩展传来的 JSON 里带长链接），
+            // 按 Content-Length 收满为止；不依赖对端关闭连接，避免互相等死。
+            let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
+            let mut buf: Vec<u8> = Vec::with_capacity(16384);
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = match s.read(&mut chunk) { Ok(n) => n, Err(_) => break };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 65536 {
+                    break;
+                }
+                if let Some(sep) = find_sub(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+                    let need = head
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= sep + 4 + need {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let first = text.lines().next().unwrap_or("").to_ascii_uppercase();
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+
+            if first.starts_with("OPTIONS") {
+                let _ = s.write_all(
+                    b"HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Methods: POST, OPTIONS\r\n\
+Content-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+
+            // 浏览器扩展点「下载」：/grab 收 JSON，取出页面链接 → 弹前台 + 交给前端解析下载
+            if first.starts_with("POST /GRAB") {
+                let link = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        let page = v.get("pageUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        let src = v.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        if !page.is_empty() { Some(page) } else if !src.is_empty() { Some(src) } else { None }
+                    });
+                match link {
+                    Some(u) => {
+                        if let Some(eng) = app.try_state::<Arc<Engine>>() {
+                            *eng.pending_url.lock().unwrap() = Some(u.clone());
+                        }
+                        let _ = app.emit("fs-grab", u);
+                        show_main_window(&app);
+                        let payload: &[u8] = r#"{"ok":true}"#.as_bytes();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(payload);
+                    }
+                    None => {
+                        let payload: &[u8] = r#"{"ok":false,"error":"没有收到链接"}"#.as_bytes();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(payload);
+                    }
+                }
+                continue;
+            }
+
             if !body.is_empty() {
                 if let Some(eng) = app.try_state::<Arc<Engine>>() {
                     *eng.pending_url.lock().unwrap() = Some(body.clone());
@@ -3119,6 +3205,8 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
 
 
 

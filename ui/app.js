@@ -359,13 +359,14 @@ function demoAnalyze(u) {
 }
 
 /* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起）统一在这里落地 */
-function handleExternal(url) {
+function handleExternal(url, autoStart) {
   const u = (url || '').trim();
   if (!u) return;
   setPage('queue');
   const input = document.getElementById('urlInput');
   input.value = u;
   toast(u.startsWith('magnet:') ? '收到磁力链接，正在解析' : '收到下载链接，正在解析');
+  if (autoStart) state.externalStart = true;
   analyze();
 }
 
@@ -384,6 +385,11 @@ async function analyze() {
     const a = TAURI ? await inv('analyze_url', { url: u }) : demoAnalyze(u);
     state.analysis = a; state.sel = 0;
     renderAnalysis();
+    if (state.externalStart) {
+      // 扩展里点的下载：解析成功就立刻排进队列开始下
+      state.externalStart = false;
+      if (a && a.ok) startDownload();
+    }
   } catch (e) {
     toast('解析失败：' + (e.message || e));
   } finally {
@@ -796,6 +802,9 @@ function switchSetPane(name, remember) {
   document.querySelectorAll('#setModal .set-page').forEach(p => {
     p.classList.toggle('on', p.dataset.page === name);
   });
+  // 退出应用是全局危险操作，只在“关于”页露出，避免在其他设置页误触
+  const btnQuit = document.getElementById('btnQuit');
+  if (btnQuit) btnQuit.classList.toggle('hidden', name !== 'about');
   if (remember !== false) { try { localStorage.setItem('fs_set_pane', name); } catch { } }
 }
 
@@ -1159,6 +1168,8 @@ function bindEvents() {
       } catch (er) { toast(String(er.message || er)); }
     });
     evtApi.listen('fs-external', e => handleExternal(String(e.payload || '')));
+  // 浏览器扩展里点「下载当前视频」= 明确要下，落地后解析完直接开始，不再等用户二次确认
+  evtApi.listen('fs-grab', e => handleExternal(String(e.payload || ''), true));
   }
   if (TAURI) {
     inv('take_pending_url').then(u => { if (u) handleExternal(u); }).catch(() => { });

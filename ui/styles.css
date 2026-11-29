@@ -969,3 +969,50 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   .t-actions { gap: 4px; }
   .t-actions .icon-btn { width: 30px; height: 30px; }
 }
+
+/* ===== 并行分片：多轨流动动画 ===== */
+.p-bar { height: 20px; gap: 3px; }
+.seg {
+  border-radius: 6px;
+  background: linear-gradient(180deg, #f2f6fb, #dfe8f3);
+  box-shadow: inset 0 1px 2px rgba(23, 45, 75, .10);
+}
+.seg > i {
+  display: block; height: 100%; border-radius: 5px;
+  background: linear-gradient(180deg, #55bff0, #1a7cbd);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45), inset 0 -1px 0 rgba(255, 255, 255, .18);
+  transition: width .42s cubic-bezier(.22, .8, .3, 1);
+}
+/* 填充顶部的一条高光，像液面 */
+.seg > i::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, .95), rgba(255, 255, 255, .35));
+}
+/* 正在下的那一格：外圈发光 + 斜纹持续扫过 */
+.seg.run {
+  box-shadow: inset 0 1px 2px rgba(23, 45, 75, .08), 0 0 0 1px rgba(46, 143, 216, .5), 0 0 12px rgba(46, 143, 216, .42);
+  animation: segBreath 1.5s ease-in-out infinite;
+}
+.seg.run > i::before {
+  content: ''; position: absolute; inset: 0;
+  background: repeating-linear-gradient(115deg, rgba(255, 255, 255, 0) 0 5px, rgba(255, 255, 255, .5) 5px 8px);
+  animation: segFlow .75s linear infinite;
+}
+@keyframes segFlow { from { transform: translateX(-8px); } to { transform: translateX(0); } }
+@keyframes segBreath {
+  0%, 100% { box-shadow: inset 0 1px 2px rgba(23, 45, 75, .08), 0 0 0 1px rgba(46, 143, 216, .45), 0 0 7px rgba(46, 143, 216, .3); }
+  50% { box-shadow: inset 0 1px 2px rgba(23, 45, 75, .08), 0 0 0 1px rgba(46, 143, 216, .7), 0 0 16px rgba(46, 143, 216, .58); }
+}
+.seg.ok > i { background: linear-gradient(180deg, #43d69a, #17996a); }
+.seg.ok { box-shadow: inset 0 1px 2px rgba(23, 64, 45, .12); }
+.seg.err > i { background: linear-gradient(180deg, #f0746a, #cf4438); }
+.seg.wait::after { opacity: .2; }
+.seg-nums { gap: 3px; margin-bottom: 3px; }
+.seg-nums b { font-size: 9.5px; letter-spacing: .15px; }
+.seg-nums b.run { color: #0f6aa1; text-shadow: 0 0 8px rgba(46, 143, 216, .35); }
+/* 单线程也一样有呼吸感 */
+.single-bar > i { transition: width .4s cubic-bezier(.22, .8, .3, 1); }
+
+/* 运行中的那一格给两倍宽，配扫光才看得出"这一格在动" */
+.seg.run { flex: 2 1 0; }
+.seg.ok { background: linear-gradient(180deg, #eafaf2, #dcf3e7); }

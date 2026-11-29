@@ -42,7 +42,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
     return true;
   }
+  // 点「下载」→ 交给主程序（17899 单实例端口），主程序会弹到前台并直接开下
+  if (msg && msg.type === 'grab') {
+    grab(msg).then(sendResponse);
+    return true;
+  }
 });
+
+async function grab(msg) {
+  const body = JSON.stringify({
+    pageUrl: (msg.pageUrl || '').slice(0, 4000),
+    src: (msg.src || '').slice(0, 4000),
+    title: (msg.title || '').slice(0, 500),
+  });
+  try {
+    const res = await fetch('http://127.0.0.1:17899/grab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: '连不上 FastSave（把程序打开再点一次）' };
+  }
+}
 
 chrome.tabs.onRemoved.addListener(async (id) => {
   const map = await load();
