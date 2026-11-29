@@ -2196,6 +2196,84 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/* ============================ 引擎版本与更新 ============================ */
+
+#[derive(serde::Serialize)]
+struct ToolVersions {
+    aria2: Option<String>,
+    ytdlp: Option<String>,
+    ffmpeg: Option<String>,
+}
+
+/// 从 "aria2 version 1.37.0" / "ffmpeg version 9.1-essentials_build" 这类首行里抠出版本号
+fn leading_version(line: &str) -> Option<String> {
+    let start = line.find(|c: char| c.is_ascii_digit())?;
+    let mut end = start;
+    for (i, ch) in line[start..].char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            end = start + i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let v = line[start..end].trim_end_matches('.').to_string();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn tool_version(name: &str, args: &[&str]) -> Option<String> {
+    let exe = platform::tool_exe(name)?;
+    let out = platform::hide_console(Command::new(&exe).args(args))
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    leading_version(text.lines().next().unwrap_or(""))
+}
+
+/// 读三个外置内核的真实版本号（只读命令，毫秒级）
+#[tauri::command]
+async fn tool_versions() -> ToolVersions {
+    tauri::async_runtime::spawn_blocking(|| ToolVersions {
+        aria2: tool_version("aria2c", &["--version"]),
+        ytdlp: tool_version("yt-dlp", &["--version"]),
+        ffmpeg: tool_version("ffmpeg", &["-version"]),
+    })
+    .await
+    .unwrap_or(ToolVersions {
+        aria2: None,
+        ytdlp: None,
+        ffmpeg: None,
+    })
+}
+
+/// 让 yt-dlp 自更新：yt-dlp 自带 -U，会走系统代理拉官方最新版并原地替换 exe
+#[tauri::command]
+async fn update_ytdlp() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let exe = platform::tool_exe("yt-dlp")
+            .ok_or_else(|| "找不到 yt-dlp，重启应用让它重新落盘".to_string())?;
+        let out = platform::hide_console(Command::new(&exe).arg("-U"))
+            .output()
+            .map_err(|e| format!("调起 yt-dlp 失败：{e}"))?;
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        if !err.trim().is_empty() {
+            if !text.trim().is_empty() {
+                text.push('\n');
+            }
+            text.push_str(err.trim());
+        }
+        if text.trim().is_empty() {
+            return Err("yt-dlp 没有任何输出，可能被网络挡住了".to_string());
+        }
+        Ok(text.trim().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 /* ============================ 路径与初始化 ============================ */
 
 /// 兼容两种目录结构：仓库根即应用目录（src-tauri/../extension），
@@ -2790,6 +2868,8 @@ pub fn run() {
             get_settings,
             set_settings,
             copy_extension_path,
+            tool_versions,
+            update_ytdlp,
             toggle_maximize,
             hide_to_tray,
             take_pending_url,
@@ -3035,6 +3115,7 @@ mod resume_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
 
 
 

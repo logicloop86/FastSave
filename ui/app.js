@@ -574,6 +574,50 @@ function fillSettings() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
+  setSniffHint(mode);
+}
+
+const SNIFF_HINTS = {
+  ask: '只进列表，点了才下',
+  queue: '先进队列但暂停着，不占带宽',
+  auto: '命中直接开始下',
+};
+function setSniffHint(mode) {
+  const el = document.getElementById('sniffHint');
+  if (el) el.textContent = SNIFF_HINTS[mode] || SNIFF_HINTS.ask;
+}
+
+/* ---------------- 引擎版本 / 更新 ---------------- */
+async function loadToolVersions() {
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v || '--';
+  };
+  if (!TAURI) { put('verAria', '1.37.0'); put('verYtdlp', '2026.11.23'); put('verFfmpeg', '9.1'); return; }
+  try {
+    const v = await inv('tool_versions');
+    put('verAria', v.aria2);
+    put('verYtdlp', v.ytdlp);
+    put('verFfmpeg', v.ffmpeg);
+  } catch (e) { /* 读不到就保持 -- */ }
+}
+
+async function updateYtdlp(btn) {
+  const msg = document.getElementById('ytdlpMsg');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '更新中…';
+  if (msg) { msg.classList.remove('hidden', 'bad'); msg.textContent = '正在连 yt-dlp 官方源，检查版本…'; }
+  try {
+    const out = await inv('update_ytdlp');
+    const lines = String(out || '').trim().split('\n').filter(Boolean);
+    const brief = lines.slice(-2).join('\n');
+    if (msg) { msg.classList.remove('hidden', 'bad'); msg.textContent = brief || '已处理完成'; }
+  } catch (e) {
+    if (msg) { msg.classList.remove('hidden'); msg.classList.add('bad'); msg.textContent = '更新失败：' + String(e && e.message ? e.message : e); }
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+    loadToolVersions();
+  }
 }
 
 /* ---------------- 版本与更新 ------------- */
@@ -746,7 +790,7 @@ function setPage(page) {
 function openModal(id) {
   closeClipPop();
   document.getElementById(id).classList.remove('hidden');
-  if (id === 'setModal') fillSettings();
+  if (id === 'setModal') { fillSettings(); loadToolVersions(); }
   syncTabs();
 }
 function closeAllModals() {
@@ -780,6 +824,63 @@ async function refresh() {
   } catch (e) { console.warn('refresh failed', e); }
 }
 
+/* ---------------- 全窗口拖动 ----------------
+   判据：按下点没有可交互语义（不是表单控件 / 按钮 / 链接 / 标签 / 可编辑区），
+   左键移动超过阈值、且没在选文字，才把这一下判成"拖窗口"。
+   这样单击仍是单击，拖选仍是拖选，只有"想移动窗口"的动作才会移窗口。 */
+function bindGlobalDrag(appWin) {
+  if (!appWin || typeof appWin.startDragging !== 'function') return;
+
+  const BLOCK = 'input, textarea, select, button, a, label, [contenteditable="true"], [data-nodrag], .no-drag';
+  const DRAG_T = 5;
+  let pend = null;
+
+  // 按住的位置是不是某层容器的滚动条，是就把这次拖动留给滚动条
+  function onScrollbar(e) {
+    let el = e.target;
+    while (el && el !== document.body) {
+      const cs = getComputedStyle(el);
+      const oy = cs.overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 2) {
+        const r = el.getBoundingClientRect();
+        const bw = parseFloat(cs.borderRightWidth) || 0;
+        const sb = el.offsetWidth - el.clientWidth - (parseFloat(cs.borderLeftWidth) || 0) - bw;
+        if (sb > 2 && e.clientX > r.right - bw - sb) return true;
+        return false;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const t = e.target;
+    if (!t || typeof t.closest !== 'function') return;
+    if (t.closest(BLOCK)) return;
+    if (t.closest('[data-tauri-drag-region]')) return;   // 顶栏已有原生拖动，别重复触发
+    if (onScrollbar(e)) return;
+    pend = { x: e.clientX, y: e.clientY };
+  }, true);
+
+  document.addEventListener('pointermove', (e) => {
+    if (!pend) return;
+    if (Math.abs(e.clientX - pend.x) + Math.abs(e.clientY - pend.y) < DRAG_T) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) { pend = null; return; }
+    pend = null;
+    try {
+      const p = appWin.startDragging();
+      if (p && typeof p.catch === 'function') p.catch(() => { });
+    } catch (err) { console.warn('startDragging failed', err); }
+  }, true);
+
+  const cancel = () => { pend = null; };
+  document.addEventListener('pointerup', cancel, true);
+  document.addEventListener('pointercancel', cancel, true);
+  window.addEventListener('blur', cancel);
+}
+
 /* ---------------- 事件 ---------------- */
 function bindEvents() {
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
@@ -799,6 +900,9 @@ function bindEvents() {
       else await appWin.close();
     } catch (err) { console.warn('window action failed', err); }
   }));
+
+  // 全窗口拖动：无边框窗口下，除交互控件外的任意位置按住拖动都能移窗
+  bindGlobalDrag(appWin);
 
   // 顶栏 / 投放区快捷入口
   const openers = document.querySelectorAll('[data-open]');
@@ -957,6 +1061,8 @@ function bindEvents() {
   document.getElementById('btnSetDir').addEventListener('click', changeDir);
   document.getElementById('btnChangeDir').addEventListener('click', changeDir);
   document.getElementById('btnExtDir').addEventListener('click', () => inv('copy_extension_path').catch(() => { }));
+  const updY = document.getElementById('btnUpdYtdlp');
+  if (updY) updY.addEventListener('click', () => updateYtdlp(updY));
   document.getElementById('btnQuit').addEventListener('click', () => inv('quit_app').catch(() => { }));
   document.getElementById('btnCheckUpd').addEventListener('click', () => checkUpdate(true));
   const REPO = 'https://github.com/logicloop86/FastSave';
@@ -1002,6 +1108,7 @@ function bindEvents() {
       document.querySelectorAll('#sniffMode .seg-btn').forEach(x => { x.classList.remove('on'); x.setAttribute('aria-pressed', 'false'); });
       b.classList.add('on');
       b.setAttribute('aria-pressed', 'true');
+      setSniffHint(b.dataset.mode);
       saveSettings({ sniff_mode: b.dataset.mode });
     });
   }
@@ -1178,6 +1285,10 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
+
+
+
 
 
 

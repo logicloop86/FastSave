@@ -258,44 +258,100 @@
   <div class="modal-card">
     <div class="modal-head"><h3>设置</h3><button class="modal-x" data-close="setModal"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg></button></div>
     <div class="set-list">
-      <div class="set-row"><label>下载目录</label><div class="r"><span class="mono" id="setDir">--</span><button class="ghost sm" id="btnSetDir">更改</button></div></div>
-      <div class="set-row"><label>同时下载数</label><div class="r"><input class="num" id="setConcurrency" type="number" min="1" max="8" /></div></div>
-      <div class="set-row"><label>每任务线程（分片）数</label><div class="r"><input class="num" id="setThreads" type="number" min="1" max="16" /></div></div>
-      <div class="set-row"><label>全局限速（MB/s，0 不限）</label><div class="r"><input class="num" id="setLimit" type="number" min="0" step="0.5" /></div></div>
-
-      <div class="set-sep">后台与开机启动</div>
-      <div class="set-row"><label>关闭窗口时留在托盘，下载继续</label><div class="r"><button class="switch on" id="setCloseTray" role="switch" aria-checked="true" aria-label="关闭窗口时留在托盘"></button></div></div>
-      <div class="set-row"><label>最小化时收进托盘</label><div class="r"><button class="switch" id="setMinTray" role="switch" aria-checked="false" aria-label="最小化时收进托盘"></button></div></div>
-      <div class="set-row"><label>开机自动启动</label><div class="r"><button class="switch" id="setAutostart" role="switch" aria-checked="false" aria-label="开机自动启动"></button></div></div>
-      <div class="set-row"><label>启动后直接待在托盘</label><div class="r"><button class="switch" id="setStartHidden" role="switch" aria-checked="false" aria-label="启动后直接待在托盘"></button></div></div>
-      <div class="set-row"><label>接管 magnet: 磁力链接</label><div class="r"><button class="switch" id="setMagnet" role="switch" aria-checked="false" aria-label="接管磁力链接"></button></div></div>
-      <div class="set-note">后台运行时照样接活：浏览器扩展嗅探到的资源、系统里双击的磁力链、拖到窗口或任务栏的下载链接，都会直接进本软件队列。</div>
-
-      <div class="set-sep">嗅探到资源后</div>
-      <div class="set-row"><label>处理方式</label><div class="r">
-        <div class="seg-opt" id="sniffMode">
-          <button class="seg-btn" data-mode="ask" title="嗅探结果只进列表，你点「加入下载」才动">只提醒我</button>
-          <button class="seg-btn" data-mode="queue" title="自动进队列但先暂停，不占带宽">先入队不下载</button>
-          <button class="seg-btn" data-mode="auto" title="命中就直接开始下载">直接开始</button>
+      <section class="set-group">
+        <div class="set-group-head">下载</div>
+        <div class="set-row">
+          <div class="lab"><b>下载目录</b><span class="hint mono ell" id="setDir">--</span></div>
+          <div class="r"><button class="ghost sm" id="btnSetDir">更改</button></div>
         </div>
-      </div></div>
-      <div class="set-note">只提醒我：只进列表，点「加入下载」才动；先入队不下载：先占位、不占带宽；直接开始：命中就下。网页、图片、m3u8/ts 分片在任何模式下都不会被自动接手。</div>
+        <div class="set-row">
+          <div class="lab"><b>同时下载数</b><span class="hint">同时跑几个任务，多出来的排队等位</span></div>
+          <div class="r"><input class="num" id="setConcurrency" type="number" min="1" max="8" /></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>每任务分片数</b><span class="hint">单个文件切几段并行拉，越高越快，也越费源站</span></div>
+          <div class="r"><input class="num" id="setThreads" type="number" min="1" max="16" /></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>全局限速</b><span class="hint">MB/s，填 0 就是不限速</span></div>
+          <div class="r"><input class="num" id="setLimit" type="number" min="0" step="0.5" /></div>
+        </div>
+      </section>
 
-      <div class="set-sep">运行状态</div>
-      <div class="set-row"><label>下载引擎 aria2c</label><div class="r"><span class="state" id="engineState">检测中</span></div></div>
-      <div class="set-row"><label>解析内核 yt-dlp</label><div class="r"><span class="state" id="ytdlpState">检测中</span></div></div>
-      <div class="set-row"><label>Chrome 嗅探扩展</label><div class="r"><button class="ghost sm" id="btnExtDir">复制扩展路径</button></div></div>
-      <div class="set-row"><label>关于本项目</label><div class="r">
-        <button class="ghost sm" id="btnRepo">GitHub 主页</button>
-        <button class="ghost sm" id="btnIssue">提 Issue</button>
-      </div></div>
-      <div class="set-row"><label>当前版本</label><div class="r">
-        <span class="mono" id="verNow">v0.4.0</span>
-        <button class="ghost sm" id="btnCheckUpd">检查更新</button>
-      </div></div>
-      <div class="upd-box hidden" id="updBox"></div>
-    </div>
-    <div class="modal-foot"><button class="ghost sm" id="btnQuit">退出应用</button><span class="hint">改完自动保存</span><button class="btn-primary" data-close="setModal">完成</button></div>
+      <section class="set-group">
+        <div class="set-group-head">后台与托盘</div>
+        <div class="set-row">
+          <div class="lab"><b>关掉窗口后继续下载</b><span class="hint">收进托盘，进程不退出</span></div>
+          <div class="r"><button class="switch on" id="setCloseTray" role="switch" aria-checked="true" aria-label="关闭窗口后继续下载"></button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>最小化时收进托盘</b><span class="hint">不占任务栏，点托盘图标再回来</span></div>
+          <div class="r"><button class="switch" id="setMinTray" role="switch" aria-checked="false" aria-label="最小化时收进托盘"></button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>开机自动启动</b><span class="hint">登录系统后自动把程序拉起来</span></div>
+          <div class="r"><button class="switch" id="setAutostart" role="switch" aria-checked="false" aria-label="开机自动启动"></button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>启动后直接待在托盘</b><span class="hint">开机自启时尤其有用，不闪一下窗口</span></div>
+          <div class="r"><button class="switch" id="setStartHidden" role="switch" aria-checked="false" aria-label="启动后直接待在托盘"></button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>接管 magnet: 磁力链接</b><span class="hint">别处点磁力链，直接交给本软件</span></div>
+          <div class="r"><button class="switch" id="setMagnet" role="switch" aria-checked="false" aria-label="接管磁力链接"></button></div>
+        </div>
+        <div class="set-group-note">在后台也照样接活：扩展嗅到的资源、双击的磁力链、拖到窗口或任务栏的链接，都直接进队列。</div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head">资源嗅探</div>
+        <div class="set-row">
+          <div class="lab"><b>嗅探到资源后</b><span class="hint" id="sniffHint">只进列表，点「加入下载」才动</span></div>
+          <div class="r">
+            <div class="seg-opt" id="sniffMode">
+              <button class="seg-btn" data-mode="ask">只提醒我</button>
+              <button class="seg-btn" data-mode="queue">先入队不下载</button>
+              <button class="seg-btn" data-mode="auto">直接开始</button>
+            </div>
+          </div>
+        </div>
+        <div class="set-group-note">网页、图片、m3u8/ts 分片在任何模式下都不会被自动接手，避免下回一堆碎文件。</div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head">引擎与组件</div>
+        <div class="set-row">
+          <div class="lab"><b>aria2c</b><span class="hint"><span class="state" id="engineState">检测中</span> <span class="mono" id="verAria">--</span></span></div>
+          <div class="r"><span class="hint">下载内核，随安装包分发</span></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>yt-dlp</b><span class="hint"><span class="state" id="ytdlpState">检测中</span> <span class="mono" id="verYtdlp">--</span></span></div>
+          <div class="r"><button class="ghost sm" id="btnUpdYtdlp">更新内核</button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>ffmpeg / ffprobe</b><span class="hint mono" id="verFfmpeg">--</span></div>
+          <div class="r"><span class="hint">音画合并、转封装</span></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>Chrome 嗅探扩展</b><span class="hint">装一次，之后在网页上挑资源</span></div>
+          <div class="r"><button class="ghost sm" id="btnExtDir">复制扩展路径</button></div>
+        </div>
+        <div class="tool-msg hidden" id="ytdlpMsg"></div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head">关于</div>
+        <div class="set-row">
+          <div class="lab"><b>FastSave</b><span class="hint mono" id="verNow">v0.4.0</span></div>
+          <div class="r"><button class="ghost sm" id="btnCheckUpd">检查更新</button></div>
+        </div>
+        <div class="set-row">
+          <div class="lab"><b>反馈</b><span class="hint">遇到问题、想要功能，都能提</span></div>
+          <div class="r"><button class="ghost sm" id="btnRepo">GitHub</button><button class="ghost sm" id="btnIssue">提 Issue</button></div>
+        </div>
+        <div class="upd-box hidden" id="updBox"></div>
+      </section>
+    </div>    <div class="modal-foot"><button class="ghost sm" id="btnQuit">退出应用</button><span class="hint">改完自动保存</span><button class="btn-primary" data-close="setModal">完成</button></div>
   </div>
 </div>
 
@@ -330,6 +386,7 @@
 <script src="app.js"></script>
 </body>
 </html>
+
 
 
 
