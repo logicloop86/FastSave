@@ -531,8 +531,13 @@ function syncTabs() {
     el.classList.toggle('active', active);
   });
 }
+function closeClipPop() {
+  const pop = document.getElementById('clipPop');
+  if (pop) pop.classList.add('hidden');
+}
 function setPage(page) {
   state.page = page;
+  closeClipPop();
   document.getElementById('viewQueue').classList.toggle('hidden', page !== 'queue');
   document.getElementById('viewSniff').classList.toggle('hidden', page !== 'sniff');
   document.getElementById('viewTrash').classList.toggle('hidden', page !== 'trash');
@@ -541,6 +546,7 @@ function setPage(page) {
   syncTabs();
 }
 function openModal(id) {
+  closeClipPop();
   document.getElementById(id).classList.remove('hidden');
   if (id === 'setModal') fillSettings();
   syncTabs();
@@ -703,9 +709,17 @@ function bindEvents() {
     const b = e.target.closest('[data-clip]');
     if (!b) return;
     document.getElementById('urlInput').value = b.dataset.clip;
-    document.getElementById('clipPop').classList.add('hidden');
+    closeClipPop();
     analyze();
   });
+  // 点空白处 / 别处即收起剪贴板历史（按钮自身除外，否则会关了又开）
+  document.addEventListener('pointerdown', e => {
+    if (document.getElementById('clipPop').classList.contains('hidden')) return;
+    if (e.target.closest('#clipPop')) return;
+    if (e.target.closest('#btnClip, #btnClip2')) return;
+    closeClipPop();
+  }, true);
+  window.addEventListener('blur', closeClipPop);
 
   // 弹窗关闭
   document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => {
