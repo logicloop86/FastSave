@@ -138,11 +138,12 @@ function segsOf(t) {
 
 function protoLine(t) {
   const n = Math.max(1, (t.segments || []).length);
+  const th = Math.max(1, t.threads || n);
   const host = hostOf(t.url);
   const head = host ? `源: ${host} · ` : '';
   if (t.source === 'ytdlp') return head + '分配协议: yt-dlp 解析 · 音画合并后落盘';
-  if (t.source === 'aria') return head + (/^magnet:/.test(t.url) ? '分配协议: aria2 · BT 分块' : `分配协议: aria2 · ${n} 连接并发`);
-  return head + (n > 1 ? `分配协议: HTTP Range 直连 · ${n} 线程并发` : '分配协议: HTTP 直连 · 单线程写入');
+  if (t.source === 'aria') return head + (/^magnet:/.test(t.url) ? '分配协议: aria2 · BT 分块' : `分配协议: aria2 · ${th} 连接并发`);
+  return head + (th > 1 ? `分配协议: HTTP Range 直连 · ${th} 连接并发` : '分配协议: HTTP 直连 · 单线程写入');
 }
 
 function pillsHTML(t) {
@@ -193,13 +194,12 @@ function cabHTML(t) {
   const paused = t.status === 'paused';
   const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
 
-  // 分段条只做视觉：每块一根自己的进度，色相从红走到绿，数字只标自己的百分比
+  // 分段条只做视觉：每块一片的进度，色相从红走到绿，不放任何文字
   const cells = (multi ? segs : [{ idx: 0, done: t.done || 0, total: total, status: '' }]).map((sg, i) => {
     const st = stripState(sg, t);
     const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
-    const hi = inner >= 84;
     const tip = Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72));
-    return `<span class="cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${hi ? ' hi' : ''}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i></span>`;
+    return `<span class="cell ${st}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i></span>`;
   }).join('');
 
   const footMid = done
@@ -209,7 +209,7 @@ function cabHTML(t) {
       : paused
         ? `已暂停 · 断点已保存`
         : multi
-          ? `${n} 线程 · 每块 ≈ ${block || '…'}`
+          ? `${Math.max(1, t.threads || n)} 连接 · ${n} 片 · 每片 ≈ ${block || '…'}`
           : `单线程直写`;
 
   return `
@@ -331,7 +331,7 @@ function patchTaskNode(node, t) {
   const multi = segs.length > 1;
   const cells = node.querySelectorAll('.cab-cells .cell');
   const paint = (cell, st, inner) => {
-    const cls = `cell ${st}${st === 'run' && inner < 45 ? ' dim' : ''}${inner >= 84 ? ' hi' : ''}`;
+    const cls = `cell ${st}`;
     if (cell.className !== cls) cell.className = cls;
     const left = inner.toFixed(2) + '%';
     if (cell.style.getPropertyValue('--left') !== left) cell.style.setProperty('--left', left);
@@ -360,7 +360,7 @@ function patchTaskNode(node, t) {
         : t.status === 'paused'
           ? '已暂停 · 断点已保存'
           : multi
-            ? `${segs.length} 线程 · 每块 ≈ ${block || '…'}`
+            ? `${Math.max(1, t.threads || segs.length)} 连接 · ${segs.length} 片 · 每片 ≈ ${block || '…'}`
             : '单线程直写';
     if (calEl.textContent !== txt) calEl.textContent = txt;
   }

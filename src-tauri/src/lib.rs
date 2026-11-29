@@ -60,6 +60,9 @@ pub struct Task {
     pub thumb: Option<String>,
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// 这条任务用的并发连接数（分片数通常比它多，多出来的片排队由空闲连接领走）
+    #[serde(default)]
+    pub threads: u32,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -451,9 +454,10 @@ fn slice_count(len: u64, threads: u32) -> u32 {
     if len < 1024 * 1024 {
         return 1;
     }
-    // 切片数 = 线程数（每片至少 1MB），4 线程就是 4 个切片动画
-    let by_size = (len / (1024 * 1024)).max(2) as u32;
-    threads.clamp(1, 16).min(by_size).max(1)
+    // 分片数 = 线程数的两倍（每片至少 2MB）：片比连接多，谁先下完谁领下一片，
+    // 慢连接不会把整条尾巴拖住，进度也就不会八条齐步走
+    let by_size = (len / (2 * 1024 * 1024)).max(2) as u32;
+    (threads.clamp(1, 16) * 2).clamp(2, 64).min(by_size)
 }
 
 #[derive(Default)]
@@ -726,18 +730,92 @@ fn seg_mark_err(engine: &Engine, id: &str, idx: u32, msg: &str) {
     engine.save_tasks();
 }
 
+/// 一个下载工人：反复从任务的分片队列里领下一片，下完再领，直到没有可领的
+async fn chunk_worker(
+    engine: Arc<Engine>,
+    id: String,
+    ctl: Arc<Ctl>,
+    path: PathBuf,
+    url: String,
+) {
+    loop {
+        if ctl.cancel.load(Ordering::SeqCst) || ctl.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let job = {
+            let mut tasks = engine.tasks.lock().unwrap();
+            match tasks.iter_mut().find(|t| t.id == id) {
+                Some(t) => {
+                    let mut job = None;
+                    for s in t.segments.iter_mut() {
+                        if s.status == "waiting" || s.status == "paused" {
+                            if s.done >= s.total {
+                                s.status = "done".into();
+                                continue;
+                            }
+                            s.status = "active".into();
+                            job = Some((s.idx, s.start, s.end, s.done.min(s.total), s.total));
+                            break;
+                        }
+                    }
+                    if job.is_some() {
+                        t.status = "active".into();
+                    }
+                    job
+                }
+                None => None,
+            }
+        };
+        let Some((idx, start, end, done, seg_total)) = job else {
+            return;
+        };
+        run_seg(
+            engine.clone(),
+            id.clone(),
+            ctl.clone(),
+            path.clone(),
+            url.clone(),
+            idx,
+            start,
+            end,
+            done,
+            seg_total,
+        )
+        .await;
+    }
+}
+
 async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
     let sem = engine.permits.lock().unwrap().clone();
-    let (url, dir, name, total, kind) = {
+    let def_threads = engine.settings.lock().unwrap().threads.clamp(1, 16);
+    let (url, dir, name, total, kind, threads) = {
         let tasks = engine.tasks.lock().unwrap();
         match tasks.iter().find(|t| t.id == id) {
-            Some(t) => (t.url.clone(), t.dir.clone(), t.name.clone(), t.total, t.kind.clone()),
+            Some(t) => (
+                t.url.clone(),
+                t.dir.clone(),
+                t.name.clone(),
+                t.total,
+                t.kind.clone(),
+                if t.threads > 0 { t.threads.min(16) } else { def_threads },
+            ),
             None => {
                 ctl.running.store(false, Ordering::SeqCst);
                 return;
             }
         }
     };
+    {
+        // 上次进程被强杀时留下的 "active" 片其实是半截，改回 paused 才允许重领
+        let mut tasks = engine.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            for sg in t.segments.iter_mut() {
+                if sg.status == "active" {
+                    sg.status = "paused".into();
+                }
+            }
+        }
+    }
     let path = Path::new(&dir).join(&name);
     if !Path::new(&dir).exists() {
         let _ = fs::create_dir_all(&dir);
@@ -772,35 +850,28 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
         if ctl.cancel.load(Ordering::SeqCst) {
             break;
         }
-        let (layout, done_all) = {
+        let (pending, done_all) = {
             let tasks = engine.tasks.lock().unwrap();
             match tasks.iter().find(|t| t.id == id) {
                 Some(t) => (
-                    t.segments
-                        .iter()
-                        .map(|s| (s.idx, s.start, s.end, s.done.min(s.total), s.total))
-                        .collect::<Vec<_>>(),
+                    t.segments.iter().any(|s| s.status != "done" && s.status != "error"),
                     !t.segments.is_empty() && t.segments.iter().all(|s| s.status == "done"),
                 ),
-                None => (Vec::new(), false),
+                None => (false, false),
             }
         };
-        if done_all || layout.is_empty() {
+        if done_all || !pending {
             break;
         }
+        // 连接池：起 threads 个工人，谁空出来谁从队列里领下一片
         let mut handles = Vec::new();
-        for (idx, start, end, done, seg_total) in layout {
-            handles.push(tauri::async_runtime::spawn(run_seg(
+        for _ in 0..threads.max(1) {
+            handles.push(tauri::async_runtime::spawn(chunk_worker(
                 engine.clone(),
                 id.clone(),
                 ctl.clone(),
                 path.clone(),
                 url.clone(),
-                idx,
-                start,
-                end,
-                done,
-                seg_total,
             )));
         }
         for h in handles {
@@ -1476,6 +1547,7 @@ async fn add_task_impl(
         res: None,
         thumb: None,
         segments: Vec::new(),
+        threads: 0,
         source: if use_aria { "aria".into() } else { "ytdlp".into() },
         gid: None,
         sel,
@@ -1554,6 +1626,7 @@ async fn add_task_impl(
             }
             if !segs.is_empty() {
                 task.segments = segs;
+                task.threads = threads.clamp(1, 16);
                 task.total = total_len;
                 task.source = "fast".into();
             } else {

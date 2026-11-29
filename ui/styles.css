@@ -1175,14 +1175,8 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   animation: cabSweep 1.45s linear infinite;
   animation-delay: calc(var(--k, 0) * 85ms);
 }
-/* 还没轮到的块也不死：极淡的呼吸，表示引擎在推数据但这一片还在等 */
-.cell.wait::after {
-  content: ''; position: absolute; inset: 0;
-  background: linear-gradient(100deg, transparent 40%, rgba(120, 160, 205, .18) 50%, transparent 60%);
-  transform: translateX(-100%);
-  animation: cabSweep 2.6s linear infinite;
-  animation-delay: calc(var(--k, 0) * 120ms);
-}
+/* 排队中的片：只是空槽，不闪，谁被连接领走谁才开始动 */
+.cell.wait { background: #e7edf5; }
 @keyframes cabSweep { to { transform: translateX(100%); } }
 
 
