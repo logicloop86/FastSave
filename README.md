@@ -19,8 +19,8 @@
 
 | 平台 | 安装包 | 体积 | 系统要求 |
 | --- | --- | --- | --- |
-| Windows 10 / 11（x64） | `FastSave_0.4.0_x64-setup.exe`（NSIS）<br>`FastSave_0.4.0_x64_en-US.msi` | ≈ 4 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
-| macOS 11+（Apple Silicon） | `FastSave_0.4.0_aarch64.dmg` | ≈ 5 MB | 无需 Rosetta，Intel 机器用 `x64` 包 |
+| Windows 10 / 11（x64） | `FastSave_0.4.0_x64-setup.exe`（NSIS，1.9 MB）<br>`FastSave_0.4.0_x64_en-US.msi`（2.6 MB） | ≈ 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS 11+（Apple Silicon） | `FastSave_0.4.0_aarch64.dmg` | 2.9 MB | 无需 Rosetta，Intel 机器用 `x64` 包 |
 
 安装包本体不含 aria2c / yt-dlp / ffmpeg 三个外部内核（体积小、也方便单独升级）。首次使用视频站点或磁力前，把这三个 exe 放进：
 
