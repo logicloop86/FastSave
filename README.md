@@ -11,6 +11,26 @@
 
 源码与问题反馈：[github.com/logicloop86/FastSave](https://github.com/logicloop86/FastSave) · [Issues](https://github.com/logicloop86/FastSave/issues)
 
+---
+
+## 下载安装（免编译）
+
+不想自己编译就直接装正式版，两个平台都是原生安装包，装完即用，不需要额外装 Rust / Node：
+
+| 平台 | 安装包 | 体积 | 系统要求 |
+| --- | --- | --- | --- |
+| Windows 10 / 11（x64） | `FastSave_0.4.0_x64-setup.exe`（NSIS）<br>`FastSave_0.4.0_x64_en-US.msi` | ≈ 4 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS 11+（Apple Silicon） | `FastSave_0.4.0_aarch64.dmg` | ≈ 5 MB | 无需 Rosetta，Intel 机器用 `x64` 包 |
+
+安装包本体不含 aria2c / yt-dlp / ffmpeg 三个外部内核（体积小、也方便单独升级）。首次使用视频站点或磁力前，把这三个 exe 放进：
+
+- Windows：`%APPDATA%\FastSave\bin\`
+- macOS：`~/Library/Application Support/FastSave/bin/`
+
+直链多线程下载不依赖任何外部内核，装完就能用。检测逻辑见 [外部依赖](#外部依赖aria2c--yt-dlp--ffmpeg)。
+
+> 安装包未做代码签名：macOS 首次打开请右键 →「打开」；Windows 报 SmartScreen 点「更多信息 → 仍要运行」。
+
 > 截图为本机 macOS 实际运行效果（1200×780）：276 MB 直链正在 8 线程分片下载（4.04 MB/s，分片条绿色为已完成、蓝色为传输中）；左栏是核心功能、资源分类与磁盘卡片，底部是引擎状态、全局速率与分片并发。
 
 ---
@@ -40,12 +60,15 @@
 
 **下载**
 
-- **多线程 Range 分片**：先探测 `Content-Length` 与 `Accept-Ranges`，再按 4 MB/片切分，最多 16 路并发；每片独立进度、独立重试，分片条实时着色。
+- **多线程 Range 分片**：先探测 `Content-Length` 与 `Accept-Ranges`，再按「片数 = 连接数」均分（2–16 条连接，最少 2 条），所有分片同时起跑、同时收尾，不会出现「前八片先跑、后八片排队」。默认 8 条连接 → 8 片。
 - **断点续传**：每个分片按已下载字节续传，暂停后恢复不会重新拉整段。
+- **失败自动重连**：单个分片断了会自动重试（0.5 秒起翻倍退避，最多 200 次）；整轮全挂时任务级再退避重来 2 轮；yt-dlp 任务失败后自动重来 3 次（3 / 5 / 9 秒），期间卡片显示「重连中」和失败原因，3 次都失败才落「失败」。
 - **同链接去重**：队列里已存在且未删除 / 未出错的同一 URL，不会重复建任务。
 - **任务生命周期**：暂停 / 恢复 / 全部暂停 / 全部恢复 / 删除（进回收站）/ 还原 / 彻底删除 / 清空已完成。
-- **磁力、BT、无 Range 直链**：交给内置 aria2c JSON-RPC（`--split 16`）。
+- **磁力、BT、无 Range 直链**：交给内置 aria2c JSON-RPC（`--split` 按连接数、`--max-tries 30`）。
 - **视频站点**：交给 yt-dlp 子进程，解析清晰度并选择格式。
+- **网页视频（HLS / DASH）并发拉片**：yt-dlp 默认一片一片顺序拉，本项目按连接数传 `--concurrent-fragments`，8 路同时拉分片再合并。
+- **YouTube 所需的 JS 运行时自动补装**：新版 yt-dlp 解 YouTube 签名必须有一个 JS 运行时（默认只认 deno），启动时自动探测 bin 里的 deno / PATH 里的 node，都没有就后台静默下载 deno 到 bin 目录，之后调用 yt-dlp 一律显式带 `--js-runtimes`。
 - **全局速率限制**：令牌桶，跨任务共享（设置里的「限速」）。
 - **磁盘统计**：实时读取目标磁盘的总量 / 已用 / 可用，左侧存储卡按百分比渲染。
 - **缩略图与角标**：ffmpeg 抽帧 + ffprobe 读时长 / 分辨率 / 编码，错误时静默降级。
@@ -72,13 +95,26 @@
 
 | 通道 | 触发条件 | 实现 | 进度来源 |
 | --- | --- | --- | --- |
-| `fast` | HEAD 探到长度且支持 Range | Rust 原生 `reqwest` 多线程分片，最多 16 片 | 每片 `done/total` 汇总 |
+| `fast` | HEAD 探到长度且支持 Range | Rust 原生 `reqwest` 多线程分片，片数 = 连接数（2–16） | 每片 `done/total` 汇总 |
 | `aria` | 磁力 / BT / 无 Range / 探测失败 | 内置 aria2c 的 JSON-RPC（自动挑空闲端口 17161 起） | `aria2.tellStatus` 轮询 |
-| `ytdlp` | 命中视频站点（YouTube / B 站等） | yt-dlp 子进程 + 解析输出 | 进程 stdout / 文件大小估算 |
+| `ytdlp` | 命中视频站点（YouTube / B 站等） | yt-dlp 子进程 + 解析输出 + `--concurrent-fragments` + `--js-runtimes` | 进程 stdout / 文件大小估算 |
 
-分片规则（`slice_count`）：小于 1 MB 单线程；否则按每片 4 MB 估算，上限由设置里的「线程数」（默认 8，1–16）决定。
+分片规则（`slice_count` / `conn_count`）：
 
-失败策略：单片连续失败 6 次标记 `error`，其余片继续；暂停是软暂停（片边界退出），删除是硬取消。
+- **片数 = 连接数**，1:1 对应。设置里「每任务连接数」范围 2–16，**填 1 也按 2 条跑**——单线程在真实网络里几乎总是更慢。
+- 120 MB 文件 / 8 条连接 → 8 片 × 15 MB，八段同时起跑八段同时收尾；不会出现超订（16 片 8 连接）导致的「两波」。
+- 小于 1 MB 的文件直接单连接写完，不再切片。
+
+失败策略：
+
+| 层级 | 重试 | 说明 |
+| --- | --- | --- |
+| 单个分片 | 0.5s 起翻倍退避，封顶 10s，最多 200 次 | 有数据进来就清零，进度保留 |
+| 整个任务（fast） | 全部分片都 error 时退避 3s / 5s 再跑 2 轮 | 期间卡片写「第 N 次中断，X 秒后自动重连」 |
+| 整个任务（yt-dlp） | 3 / 5 / 9 秒各重来一次，共 3 次 | 卡片变琥珀色「重连中」，附失败原因；3 次仍失败才落「失败」 |
+| aria2 | `--max-tries 30 --retry-wait 2` | 交给 aria2 自己重试 |
+
+暂停是软暂停（片边界退出、连接保留），删除是硬取消，两者都不触发自动重连。
 
 ---
 
@@ -203,16 +239,25 @@ cargo build --manifest-path src-tauri\Cargo.toml
 .\src-tauri\target\debug\fastsave-desktop.exe
 ```
 
-### 打包（可选，本仓库不提供成品）
+### 打包正式版（安装包）
 
 ```bash
 # 需要 tauri-cli：cargo install tauri-cli --version "^2"  或  npm i && npx tauri
-cargo tauri build
+npm run build          # = tauri build，release 编译 + 打包
 ```
 
-`bundle.targets` 已设为 `"all"`：macOS 出 `.app` / `.dmg`，Windows 出 `.msi` / `.exe`；图标同时提供 `icon.png` 与 `icon.ico`。
+`bundle.targets` 已设为 `"all"`，产物落在 `src-tauri/target/release/bundle/`：
 
-> 说明：当前没有做代码签名与公证。macOS 首次打开会被 Gatekeeper 拦，Windows 可能弹 SmartScreen，开发自用可右键放行。
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows | `bundle/nsis/FastSave_0.4.0_x64-setup.exe` | NSIS 安装包，可选安装目录、建开始菜单 / 桌面快捷方式 |
+| Windows | `bundle/msi/FastSave_0.4.0_x64_en-US.msi` | MSI 安装包，适合企业批量分发 |
+| macOS | `bundle/dmg/FastSave_0.4.0_aarch64.dmg` | Apple Silicon 磁盘映像（Intel 机器为 `x64`） |
+| macOS | `bundle/macos/FastSave.app` | 免安装应用包，直接拖进「应用程序」 |
+
+两份 Windows 安装包只差封装方式，功能完全一致；不需要 WebView2 的用户机器上安装器会自动补装运行时（Win10/11 基本自带）。
+
+> 说明：当前没有做代码签名与公证。macOS 首次打开会被 Gatekeeper 拦（右键 →「打开」放行，或 `xattr -dr com.apple.quarantine /Applications/FastSave.app`）；Windows 可能弹 SmartScreen（「更多信息 → 仍要运行」）。
 
 ### 可选：国内网络加速拉依赖
 
@@ -270,13 +315,30 @@ macOS 可用 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 | 可执行名 | `aria2c` | 自动补 `.exe` | `aria2c` |
 | 标题栏 | `titleBarStyle: Overlay` + 红绿灯留白 | 原生标题栏（`body.win` 改内边距） | 原生标题栏 |
 
-**验证状态**：macOS 已完成编译 + 实机跑通（分片下载、解析、嗅探、设置、回收站）；Windows 代码路径已写好并通过编译期 `cfg` 隔离，但**未在 Windows 实机回归**——这是当前最需要补的一块。
+**验证状态**：macOS 已完成编译 + 实机跑通（分片下载、解析、嗅探、设置、回收站）；Windows 已完成实机回归（多轮真机下载、断点续传、Hash 校验、扩展端到端、YouTube 落盘），并已产出正式安装包。
+
+---
+
+## 版本与更新日志
+
+### v0.4.0（当前）
+
+- **分片改成 1:1**：片数 = 连接数，最少 2 条，八段同起同落；设置项改名「每任务连接数」，填 1 也按 2 跑。
+- **网页视频并发拉片**：yt-dlp 传 `--concurrent-fragments`，HLS / DASH 不再是单片顺序拉。
+- **失败自动重连**：yt-dlp 任务 3 次退避重连、fast 任务整轮重来 2 轮，卡片显示「重连中」与原因。
+- **YouTube 缺 JS 运行时自动补装**：自动探测 deno / node，缺则在后台下载 deno 到 bin 并显式传 `--js-runtimes`。
+- **Chrome 扩展改名 FastSave（0.2.1）**：`/grab` 改为真实媒体地址优先，扩展认 `content-type` 与 `type=media`，ts / m4s 分片不记。
+- **分片条去文字**：每块只做红→绿渐变色块与扫光动画，不显示编号和百分比。
+
+### v0.3.x 及更早
+
+界面重构为单页工作台（顶栏 + 左栏 + 主区）、动态工人池、断点续传、回收站、资源嗅探弹窗与本地嗅探接口。
 
 ---
 
 ## Chrome 嗅探扩展
 
-`extension/` 是 MV3 扩展（0.2.0），不需要上架：
+`extension/` 是 MV3 扩展（**FastSave 0.2.1**，与主程序同名），不需要上架：
 
 1. 打开 `chrome://extensions`，右上角开启「开发者模式」。
 2. 点「加载已解压的扩展程序」，选本仓库的 `extension/` 目录。
@@ -330,7 +392,7 @@ curl -X POST http://127.0.0.1:17890/sniff \
 | aria2 RPC | `127.0.0.1:17161` 起，自动找空闲端口 |
 | 全局搜索 | `⌘K`（macOS）/ `Ctrl+K`（Windows） |
 
-`settings.json` 字段：`dir`（下载目录）、`concurrency`（同时任务数）、`limit`（全局限速 MB/s，0 为不限）、`threads`（单任务分片数，1–16）。
+`settings.json` 字段：`dir`（下载目录）、`concurrency`（同时任务数）、`limit`（全局限速 MB/s，0 为不限）、`threads`（每任务连接数 = 分片数，2–16，填 1 按 2 处理）。
 
 IPC 命令一览（`window.__TAURI__.core.invoke`）：
 
@@ -345,13 +407,15 @@ set_settings  list_sniff  add_sniff_task  clear_sniff  copy_extension_path  togg
 
 ## 已知限制
 
-- **Windows 未实机验证**：平台层按文档实现，首次在 Windows 跑可能需要微调（尤其是 PowerShell 选目录窗口与磁盘枚举）。
 - **没有代码签名**：macOS 需要右键打开，Windows 可能触发 SmartScreen。
+- **DRM 加密流不支持**：奈飞、优酷、腾讯视频会员、爱奇艺等平台的加密流任何第三方下载器都解不了，重连也过不去。
+- **需要登录态的站点要 cookies**：抖音、小红书、微博、Vimeo、Reddit、Instagram、TikTok 等，未接「从浏览器导入 cookies」前会报解析失败。
+- **无提取器的站点**：快手这类 yt-dlp 没有对应 extractor 的站，只能靠扩展嗅到真实 m3u8 / mp4 再由 `fast` 通道下载。
 - **扩展未上架**：只能开发者模式加载；Chrome 重启后若提示「已停用开发者模式扩展」，重新开启即可。
 - **嗅探列表不持久化**：重启后清空（下载任务与设置会持久化）。
 - **yt-dlp 进度是估算**：按输出文件大小推算，遇到分片流可能略跳。
 - **aria2 子进程**：应用被强制结束时可能留下 aria2c 孤儿进程，下次启动会尝试清理；正常退出会带走。
-- **不支持登录态站点**：需要 cookies 的付费 / 会员视频不在支持范围。
+- **不支持多边缘 IP 分绑**：同一 URL 通常只有一个 CDN 边缘，多连接共享同一条链路带宽，做不到 IDM 那种按 DNS 多 A 记录分 IP。
 
 ---
 
