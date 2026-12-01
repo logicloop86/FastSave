@@ -1408,6 +1408,8 @@ function bindEvents() {
     if (!b) return;
     const k = b.dataset.kind;
     if (state.kinds.has(k)) state.kinds.delete(k); else state.kinds.add(k);
+    const kindCount = document.querySelectorAll('#kindList .kind-item').length;
+    if (kindCount && state.kinds.size >= kindCount) state.kinds.clear();
     if (state.page !== 'queue') setPage('queue');
     renderTasks(); renderCounts();
   });

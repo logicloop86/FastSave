@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-and-macos-compatibility)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.2**.
+A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.3**.
 
 It puts three things in one window: **multi-threaded Range downloads for direct links**, **video-site parsing and downloading**, and **browser resource sniffing**. The UI is a task table: a custom title bar, a toolbar, categories on the left, and columns for name, size, status, progress, speed and time remaining. The status bar shows the task count, total speed, download folder and free disk space.
 
@@ -60,8 +60,8 @@ Official installers are published on [GitHub Releases](https://github.com/logicl
 
 | Platform | Installer | Size | Requirements |
 | --- | --- | --- | --- |
-| Windows 10 / 11 (x64) | `FastSave_0.4.2_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
-| macOS (Apple Silicon + Intel) | `FastSave_0.4.2_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
+| Windows 10 / 11 (x64) | `FastSave_0.4.3_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
+| macOS (Apple Silicon + Intel) | `FastSave_0.4.3_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
 
 **Windows install**
 
@@ -202,7 +202,7 @@ Pause is soft (shards exit at slice boundaries and keep their connections); dele
 
 ```
 ┌ Title bar ────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.2                                          Clipboard  ─ □ ✕ │
+│ FastSave v0.4.3                                          Clipboard  ─ □ ✕ │
 ├ Toolbar ──────────────────────────────────────────────────────────────────┤
 │ Add URL  Resume  Pause  Pause all │ Delete  Open  Folder  Clear │ Options   │
 ├ Sidebar ────────┬ Task table ─────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.2_x64-setup.exe` | Current user / all users |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.2_universal.dmg` | Universal disk image |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.3_x64-setup.exe` | Current user / all users |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.3_universal.dmg` | Universal disk image |
 
 `.github/workflows/release.yml` builds Windows and macOS on a `v*` tag (or a manual tag) and verifies:
 
@@ -511,7 +511,12 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## Changelog
 
-### v0.4.2 (current)
+### v0.4.3 (current)
+
+- The main window shrinks with its width: all six task columns stay inside the window, and "time remaining" is no longer cut off at the right edge.
+- Sidebar icons no longer take width away from the labels, so "All downloads" and "Downloading" stay fully visible in a narrow window. A selected kind uses a different background from the current view.
+
+### v0.4.2
 
 - The main window is now a custom title bar, a toolbar, sidebar categories and a task table. Progress is one overall bar; an unfinished task with more than one connection also shows a strip for each connection.
 - "Add URL" opens New download: identify the address, pick a quality, choose a folder for this task, then start now or download later (the task is created paused).
