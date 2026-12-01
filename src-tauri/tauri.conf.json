@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FastSave",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "identifier": "com.fastsave.desktop",
   "build": {
     "frontendDist": "../ui"
@@ -31,10 +31,21 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "../extension/manifest.json": "extension/manifest.json",
+      "../extension/bg.js": "extension/bg.js",
+      "../extension/content.js": "extension/content.js",
+      "../extension/overlay.css": "extension/overlay.css"
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer-hooks.nsh"
+      }
+    }
   }
 }
 

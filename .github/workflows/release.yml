@@ -33,19 +33,28 @@ jobs:
         shell: pwsh
         run: |
           $version = $env:RELEASE_TAG.TrimStart('v')
-          $installer = Get-Item "src-tauri/target/release/bundle/nsis/FastSave_${version}_x64-setup.exe"
+          $installer = (Get-Item "src-tauri/target/release/bundle/nsis/FastSave_${version}_x64-setup.exe").FullName
           $expected = (Get-FileHash 'src-tauri/target/release/fastsave-desktop.exe').Hash
-          $dir = Join-Path $env:RUNNER_TEMP 'FastSave release test'
+          # NSIS 的 /D 不接受引号，安装目录里不能有空格
+          $dir = Join-Path $env:RUNNER_TEMP 'FastSaveInstallTest'
           $installed = Join-Path $dir 'fastsave-desktop.exe'
           for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -eq 2) {
               [IO.File]::AppendAllText($installed, 'overwrite test')
             }
-            $run = Start-Process -FilePath $installer.FullName -ArgumentList "/S /CurrentUser /NS /D=$dir" -WindowStyle Hidden -Wait -PassThru
-            if ($run.ExitCode -ne 0 -or !(Test-Path -LiteralPath $installed) -or (Get-FileHash -LiteralPath $installed).Hash -ne $expected) {
-              throw "NSIS did not install the expected executable (attempt $attempt, exit $($run.ExitCode))."
+            $run = Start-Process -FilePath $installer -ArgumentList @('/S', '/CurrentUser', '/NS', "/D=$dir") -WindowStyle Hidden -Wait -PassThru
+            if ($run.ExitCode -ne 0) {
+              throw "NSIS installer exited with $($run.ExitCode) (attempt $attempt)."
             }
-            Get-Item (Join-Path $dir 'extension/manifest.json') | Out-Null
+            if (!(Test-Path -LiteralPath $installed)) {
+              throw "NSIS did not create $installed (attempt $attempt)."
+            }
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne $expected) {
+              throw "Installed executable does not match the build output (attempt $attempt)."
+            }
+            if (!(Test-Path -LiteralPath (Join-Path $dir 'extension/manifest.json'))) {
+              throw "Bundled extension is missing from the installation (attempt $attempt)."
+            }
           }
       - uses: actions/upload-artifact@v4
         with:
@@ -75,7 +84,11 @@ jobs:
           hdiutil verify "$dmg"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
           trap 'hdiutil detach "$mount"' EXIT
-          lipo -verify_arch arm64 x86_64 "$mount/FastSave.app/Contents/MacOS/fastsave-desktop"
+          binary="$mount/FastSave.app/Contents/MacOS/fastsave-desktop"
+          archs=" $(lipo -archs "$binary") "
+          echo "lipo archs:$archs"
+          case "$archs" in *" arm64 "*) ;; *) echo "missing arm64 slice"; exit 1 ;; esac
+          case "$archs" in *" x86_64 "*) ;; *) echo "missing x86_64 slice"; exit 1 ;; esac
           test -f "$mount/FastSave.app/Contents/Resources/extension/manifest.json"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$mount/FastSave.app/Contents/Info.plist")" = "$version"
       - uses: actions/upload-artifact@v4

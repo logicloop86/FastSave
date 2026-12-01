@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FastSave",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "description": "在视频右上角加下载按钮，并把页面里的媒体地址交给 FastSave 下载。",
   "permissions": [
     "activeTab",

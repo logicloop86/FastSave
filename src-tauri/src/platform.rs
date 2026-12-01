@@ -36,21 +36,32 @@ pub fn open_path(p: &str) {
 }
 
 /// 在文件管理器里定位到某个文件（Windows 用 /select，macOS 用 open -R）
-pub fn reveal_in_folder(p: &Path) {
+pub fn reveal_in_folder(p: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg("-R").arg(p).status();
-    }
+    Command::new("open").arg("-R").arg(p).spawn()?;
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer").arg(format!("/select,{}", p.display())).status();
+        use std::os::windows::process::CommandExt;
+        // Explorer expects the quotes around the path, after /select,.
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", p.display()))
+            .spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(parent) = p.parent() {
-            open_path(&parent.to_string_lossy());
-        }
+    if let Some(parent) = p.parent() {
+        open_folder(parent)?;
     }
+    Ok(())
+}
+
+pub fn open_folder(p: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    Command::new("explorer.exe").arg(p).spawn()?;
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(p).spawn()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Command::new("xdg-open").arg(p).spawn()?;
+    Ok(())
 }
 
 /* ============================ 选择目录 ============================ */
@@ -288,14 +299,15 @@ fn drive_root(p: &Path) -> String {
 
 /* ============================ 进程控制 ============================ */
 
-pub fn kill_pid(pid: u32) {
+pub fn kill_download_process(pid: u32) {
     #[cfg(target_os = "windows")]
     {
-        let _ = hide_console(Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"])).status();
+        let _ = hide_console(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])).status();
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        // yt-dlp 拥有独立进程组，退出时同时结束它启动的转码进程。
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status();
     }
 }
 

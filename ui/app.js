@@ -9,6 +9,7 @@ const state = {
   settings: null,
   sniff: [],
   analysis: null,
+  analysisUrl: '',
   sel: 0,
   limit: 40,
   page: 'queue',          // queue | sniff | trash
@@ -16,6 +17,7 @@ const state = {
   kinds: new Set(),       // video | audio | doc
   query: '',
   sniffMuted: false,      // 用户点了「这批先忽略」
+  pendingExternal: [],    // 正在解析时接收到的外部链接
 };
 
 /* ---------------- 演示数据（浏览器直接打开预览用） ---------------- */
@@ -64,14 +66,9 @@ function eta(remain, sp) {
   return h > 0 ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
 }
 function pct(t) {
-  if (!t.total) return t.status === 'done' ? 100 : 0;
-  return Math.min(100, Math.max(0, (t.done / t.total) * 100));
-}
-/* 单个分片格里的百分比：0 不写成 0.0%，满格写 100% */
-function pctLabel(v) {
-  if (!(v > 0)) return '0%';
-  if (v >= 99.5) return '100%';
-  return v >= 10 ? Math.round(v) + '%' : v.toFixed(1) + '%';
+  if (t.status === 'merging') return 100;
+  if (!(t.total > 0) || t.totalEstimated) return null;
+  return Math.min(99.9, Math.max(0, (t.done || 0) / t.total * 100));
 }
 /* 整卡百分比：保留一位小数，收尾时才是 100% */
 function totalPctLabel(v) {
@@ -109,9 +106,12 @@ const ICON = {
   doc: '<svg viewBox="0 0 24 24"><path d="M7 3.8h6.6L19 9.2v11H7z"/><path d="M13.4 3.9v5.3h5.2"/><path d="M9.6 14.6h5.6M9.6 17.2h4"/></svg>',
   iso: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.6"/></svg>',
   torrent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4l3 3.4h-6z"/><path d="M12 20l-3-3.4h6z"/></svg>',
-  pause: '<svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".8"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".8"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" class="ico"><rect x="6" y="5" width="4.2" height="14" rx="1.2"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2"/></svg>',
+  deleted: '<svg viewBox="0 0 24 24"><path d="M7 3.5h6l4 4v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z"/><path d="M13 3.5v4.8h4M9.5 12l4 4m0-4-4 4"/></svg>',
+  download: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 3.8v10.4m-3.8-3.9 3.8 3.9 3.8-3.9M5 16.3v3a.9.9 0 0 0 .9.9h12.2a.9.9 0 0 0 .9-.9v-3"/></svg>',
+  trash: '<svg class="ico" viewBox="0 0 24 24"><path d="M3.8 6.8h16.4M9 6.8V4.5h6v2.3M6 6.8l1 11.3a1.7 1.7 0 0 0 1.7 1.6h6.6a1.7 1.7 0 0 0 1.7-1.6l1-11.3M10 10v6M14 10v6"/></svg>',
   play: '<svg viewBox="0 0 24 24" class="ico"><path d="M8 5.6v12.8L18.8 12z"/></svg>',
-  folder: '<svg viewBox="0 0 24 24" class="ico"><path d="M3.8 7.6h5.2l1.8 2.2h9.4v8.6H3.8z"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" class="ico"><path d="M3 18V7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1"/><path d="M3 18a2 2 0 0 0 2 2h13a2 2 0 0 0 2-1.6l1.2-6.1a1.8 1.8 0 0 0-1.8-2.3H6.2a2 2 0 0 0-1.9 1.7L3 18Z"/></svg>',
   link: '<svg viewBox="0 0 24 24" class="ico"><path d="M10.2 13.8a3.4 3.4 0 0 0 4.8 0l2.3-2.3a3.4 3.4 0 0 0-4.8-4.8l-1.1 1.1"/><path d="M13.8 10.2a3.4 3.4 0 0 0-4.8 0l-2.3 2.3a3.4 3.4 0 0 0 4.8 4.8l1.1-1.1"/></svg>',
   close: '<svg viewBox="0 0 24 24" class="ico"><path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/></svg>',
   grid: '<svg viewBox="0 0 24 24" class="ico"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>',
@@ -136,98 +136,126 @@ function segsOf(t) {
   return (t.segments || []).slice().sort((a, b) => a.idx - b.idx);
 }
 
-function protoLine(t) {
-  const n = Math.max(1, (t.segments || []).length);
-  // yt-dlp 任务没有分片记录，并发数只能取自设置；普通任务按自己切了几段算
-  const th = Math.max(2, t.threads || (state.settings && state.settings.threads) || n);
-  const host = hostOf(t.url);
-  const head = host ? `源: ${host} · ` : '';
-  if (t.source === 'ytdlp') return head + `分配协议: yt-dlp 分片并发 · ${th} 路同时拉片 · 音画合并后落盘`;
-  if (t.source === 'aria') return head + (/^magnet:/.test(t.url) ? '分配协议: aria2 · BT 分块' : `分配协议: aria2 · ${th} 连接并发`);
-  return head + (th > 1 ? `分配协议: HTTP Range 直连 · ${th} 连接并发` : '分配协议: HTTP 直连 · 单连接写入');
+function taskDetails(t) {
+  if (t.status === 'file-deleted') return '原下载位置找不到文件';
+  const parts = [hostOf(t.url), String(t.fmt || '').toUpperCase()];
+  const count = (t.segments || []).length;
+  if (count > 1) parts.push(count + ' 段并行');
+  if (t.source === 'ytdlp' && t.threads > 1) parts.push('最多 ' + t.threads + ' 路并行');
+  if (t.status === 'done') parts.push(bytes(t.done || t.total));
+  return parts.filter(part => part && part !== 'URL').map(esc).join(' <span aria-hidden="true">·</span> ');
 }
 
 function pillsHTML(t) {
-  const p = [];
-  if (t.status === 'active') p.push(t.error ? '<span class="pill hold">重连中</span>' : '<span class="pill run">下载中</span>');
-  if (t.status === 'paused') p.push('<span class="pill hold">已暂停</span>');
-  if (t.status === 'done') p.push('<span class="pill ok">已完成</span>');
-  if (t.status === 'error') p.push('<span class="pill err">失败</span>');
-  if (t.status === 'waiting' || t.status === 'merging') p.push('<span class="pill mute">排队中</span>');
-  const kind = { video: '视频', audio: '音频', doc: '文档', iso: '镜像盘', torrent: 'BT 磁力' }[t.kind] || '资源';
-  const ext = String(t.fmt || '').toUpperCase();
-  p.push(`<span class="pill mute">${ext && ext !== 'URL' ? ext + ' · ' : ''}${kind}</span>`);
-  return p.join('');
+  const labels = {
+    active: ['run', '下载中'], paused: ['hold', '已暂停'], done: ['ok', '已完成'],
+    'file-deleted': ['deleted', '已删除'], error: ['err', '失败'], waiting: ['mute', '排队中'], merging: ['run', '合并中'],
+  };
+  const badge = t.status === 'active' && t.error ? ['hold', '重连中'] : labels[t.status];
+  return badge ? `<span class="pill ${badge[0]}">${badge[1]}</span>` : '';
 }
 
 function metaHTML(t) {
-  const paused = t.status === 'paused';
-  const total = t.total || 0;
-  const d = t.done || 0;
-  const p = pct(t);
-  const kv = [];
-  const done = t.status === 'done';
-  kv.push(done
-    ? `<span class="kv">已落盘 <b>${bytes(total || d)}</b> <em>100%</em></span>`
-    : `<span class="kv">已载 <b>${bytes(d)}</b> <em>/ ${bytes(total)}</em> <em>${totalPctLabel(p)}</em></span>`);
-  if (t.status === 'active') {
-    kv.push(`<span class="kv">速率 <b class="spd">${speed(t.speed)}</b></span>`);
-    const rem = Math.max(0, total - d);
-    kv.push(`<span class="kv">剩 <b>${t.speed > 0 ? eta(rem, t.speed) : '…'}</b></span>`);
-  } else if (paused) {
-    kv.push(`<span class="kv">续传 <b>${bytes(Math.max(0, total - d))}</b></span>`);
-  } else if (done) {
-    kv.push(`<span class="kv">校验通过</span>`);
+  if ((t.status === 'error' || t.status === 'active') && t.error) {
+    return `<span class="task-error">${esc(t.error)}</span>`;
   }
-  const host = hostOf(t.url);
-  if (t.status === 'error' && t.error) kv.push(`<span class="kv err">${esc(t.error)}</span>`);
-  else if (t.status === 'active' && t.error) kv.push(`<span class="kv err">${esc(t.error)}</span>`);
-  return kv.join('<span class="kv-sep">·</span>');
+  return '';
 }
 
-function cabHTML(t) {
-  const segs = segsOf(t);
-  const multi = segs.length > 1;
-  const n = multi ? segs.length : 1;
-  const total = t.total || 0;
-  const p = pct(t);
-  const done = t.status === 'done';
-  const err = t.status === 'error';
-  const paused = t.status === 'paused';
-  const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
+function progressStatus(t) {
+  if (t.status === 'paused') return '';
+  if (t.status === 'merging') return '正在合并音画';
+  if (t.error) return '准备重连';
+  if (!t.done && !t.speed) return '正在连接';
+  if (!t.speed) return '等待数据';
+  const remaining = !t.totalEstimated && t.total > t.done ? eta(t.total - t.done, t.speed) : '';
+  return [speed(t.speed), remaining && '剩余 ' + remaining].filter(Boolean).join(' · ');
+}
 
-  // 分段条只做视觉：每块一片的进度，色相从红走到绿，不放任何文字
-  const cells = (multi ? segs : [{ idx: 0, done: t.done || 0, total: total, status: '' }]).map((sg, i) => {
-    const st = stripState(sg, t);
-    const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
-    const tip = Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72));
-    return `<span class="cell ${st}" style="--k:${sg.idx != null ? sg.idx : i};--left:${inner.toFixed(2)}%;--tip:${tip}"><i></i></span>`;
-  }).join('');
+function downloadedLabel(t) {
+  return `<b>${bytes(t.done || 0)}</b>${t.total ? ` <em>/ ${t.totalEstimated ? '约 ' : ''}${bytes(t.total)}</em>` : ''}`;
+}
 
-  const footMid = done
-    ? `物理文件完整度 100% · 无重写`
-    : err
-      ? `已停下 · 已下的 ${bytes(t.done || 0)} 保留`
-      : paused
-        ? `已暂停 · 断点已保存`
-        : multi
-          ? `${n} 段并行 · 每段 ≈ ${block || '…'}`
-          : `单连接直写`;
+function segmentProgress(sg, t) {
+  if (!sg) return { status: 'wait', width: 0, tip: '等待新的下载分段', label: '', moving: false };
+  const status = stripState(sg, t);
+  const width = status === 'ok' ? 100 : (sg.total ? Math.min(99.9, (sg.done || 0) / sg.total * 100) : 0);
+  const label = status === 'ok' ? '100%' : sg.total ? Math.floor(width) + '%' : '';
+  const tip = label || `已下载 ${bytes(sg.done || 0)} · 总量未知`;
+  return { status, width, tip, label,
+    moving: status === 'run' && sg.speed > 0 && !t.error };
+}
 
-  return `
-    <div class="cab">
-      <div class="cab-head">
-        <span class="cab-t">${ICON.grid}全量落盘进度</span>
-        <span class="cab-num">${bytes(t.done || 0)} <em>/ ${bytes(total)}</em></span>
-        <span class="cab-pct ${done ? 'ok' : err ? 'err' : ''}">${totalPctLabel(p)}</span>
-      </div>
-      <div class="cab-bar"><i style="width:${p.toFixed(2)}%"></i></div>
-      <div class="cab-cells" style="--n:${n}">${cells}</div>
-      <div class="cab-foot">
-        <span>0.00 MB <em>(起点)</em></span>
-        <span class="cab-cal">${footMid}</span>
-        <span>${bytes(total)} <em>(EOF)</em></span>
-      </div>
+function trackProgressRows(track, limit) {
+  // 每格固定按分片编号取模归组，显示组内累计进度。
+  const countForLane = (count, idx) => Math.floor((count + limit - 1 - idx) / limit);
+  const rows = Array.from({ length: limit }, (_, idx) => ({
+    idx, total: countForLane(track.count, idx), done: countForLane(track.committed, idx),
+    status: 'waiting', speed: 0,
+  }));
+  const buffered = new Set(track.buffered || []);
+  for (const idx of buffered) rows[idx % limit].done++;
+  for (const part of track.rows) {
+    if (part.idx < track.committed || buffered.has(part.idx)) continue;
+    const row = rows[part.idx % limit];
+    if (part.total) row.done += Math.min(0.99, part.done / part.total);
+    if (part.status === 'active') {
+      row.status = 'active';
+      row.speed += part.speed || 0;
+    }
+  }
+  return rows;
+}
+
+function taskProgressGroups(t) {
+  const segments = segsOf(t);
+  if (segments.length > 1) {
+    const complete = segments.filter(row => stripState(row, t) === 'ok').length;
+    return [{ id: 'direct', summary: `已完成 ${complete} / ${segments.length}`, rows: segments }];
+  }
+  return (t.webSegments || []).filter(track => track.count > 1).map(track => ({
+    id: track.id,
+    label: track.audio ? '音频分片进度' : '视频分片进度',
+    detail: `已完成 ${track.completed} / ${track.count}`,
+    rows: trackProgressRows(track, Math.min(track.count, Math.max(1, t.threads || 1))),
+  }));
+}
+
+function fragmentLayout(groups) {
+  return JSON.stringify(groups.map(({ id, rows }) => [id, rows.length]));
+}
+
+function segmentCellHTML(segment, index, t) {
+  const { status, width, tip, label, moving } = segmentProgress(segment, t);
+  return `<span class="cell ${status}${moving ? ' flow' : ''}" data-fragment="${segment?.idx ?? ''}"
+    ${segment && !segment.total && status !== 'ok' ? 'data-unknown' : ''} style="--left:${width.toFixed(2)}%;--hue:${width * 1.42};--lane-delay:${index * -95}ms"
+    title="${esc(tip)}">
+    <i></i><b>${label}</b>
+  </span>`;
+}
+
+function segmentGroupsHTML(groups, t) {
+  return groups.map(({ id, label, detail, rows }) => `
+    <div class="cab-group" data-track="${esc(id)}">
+      ${label ? `<div class="cab-group-label">${label} · <span>${detail}</span></div>` : ''}
+      ${rows.length ? `<div class="cab-cells" style="--n:${rows.length}" aria-label="${label || '并发下载进度'}">
+        ${rows.map((segment, index) => segmentCellHTML(segment, index, t)).join('')}
+      </div>` : ''}
+    </div>`).join('');
+}
+
+function fragmentProgressHTML(t, groups) {
+  return `<div class="cab-parts${groups.length ? '' : ' hidden'}" data-layout="${esc(fragmentLayout(groups))}">${segmentGroupsHTML(groups, t)}</div>`;
+}
+
+function mainProgressHTML(t, summary) {
+  const progress = pct(t);
+  return `<div class="cab-bar" role="progressbar" aria-label="总下载进度"${progress !== null ? ` aria-valuenow="${progress.toFixed(1)}"` : ''}><i style="width:${(progress ?? 0).toFixed(2)}%;--hue:${(progress ?? 0) * 1.42}"></i></div>
+    <div class="cab-head">
+      <span class="cab-pct">${progress !== null ? totalPctLabel(progress) : '已下载'}</span>
+      <span class="cab-num">${downloadedLabel(t)}</span>
+      <span class="cab-state">${progressStatus(t)}</span>
+      <span class="cab-complete">${esc(summary)}</span>
     </div>`;
 }
 
@@ -246,46 +274,58 @@ function stripState(sg, t) {
 function taskBaseSig(t) {
   return [
     t.status, t.source, t.kind, t.name, t.url, t.thumb, t.res,
-    (t.segments || []).length, t.error || '',
+    (t.segments || []).length, t.threads, t.fmt, t.error || '',
   ].join('\u0001');
 }
 
 function taskHTML(t) {
   const done = t.status === 'done';
-  const paused = t.status === 'paused';
-  const thumb = t.thumb
-    ? `<div class="tile"><img src="${t.thumb}" alt="">${t.res ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}</div>`
-    : `<div class="tile"><span class="tile-ico">${ICON[tileOf(t)]}</span>${t.res ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}</div>`;
+  const deleted = t.status === 'file-deleted';
+  const showsProgress = ['active', 'paused', 'merging'].includes(t.status);
+  const canResume = t.status === 'paused' || t.status === 'error';
+  const actionLabel = t.status === 'error' ? '重试' : (canResume ? '继续' : '暂停');
+  const type = deleted ? 'doc' : tileOf(t);
+  const artwork = t.thumb && !deleted ? `<img src="${esc(t.thumb)}" alt="">` : `<span class="tile-ico">${ICON[deleted ? 'deleted' : type]}</span>`;
+  const thumb = `<div class="tile tile--${type}">
+    ${artwork}${t.res && !deleted ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}
+  </div>`;
 
-  const primary = done
-    ? `<button class="tk-btn primary" data-act="play" data-id="${t.id}" data-tip="用系统播放器打开">${ICON.play}立即播放</button>`
-    : `<button class="tk-btn primary ${paused ? '' : 'busy'}" data-act="${paused ? 'resume' : 'pause'}" data-id="${t.id}" data-tip="${paused ? '从断点继续' : '冻结分片、保留断点'}">${paused ? ICON.play : ICON.pause}${paused ? '继续下载' : '暂停'}</button>`;
+  let primaryAction = canResume ? 'resume' : 'pause';
+  let primaryContent = (canResume ? ICON.play : ICON.pause) + actionLabel;
+  if (deleted) {
+    primaryAction = 'redownload';
+    primaryContent = ICON.download + '重新下载';
+  } else if (done) {
+    primaryAction = 'play';
+    primaryContent = ['video', 'audio'].includes(t.kind) ? ICON.play + '播放' : ICON.folder + '打开';
+  }
+  const groups = showsProgress ? taskProgressGroups(t) : [];
 
   return `
-  <article class="task" data-id="${t.id}">
-    <div class="tk-top">
+  <article class="task" data-id="${t.id}" data-status="${t.status}">
+    <div class="tk-top${showsProgress ? ' tk-top-progress' : ''}">
+      ${showsProgress ? mainProgressHTML(t, groups[0]?.summary || '') : ''}
       ${thumb}
       <div class="tk-head">
-        <div class="tk-title">
-          <span class="tk-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</span>
-          ${pillsHTML(t)}
-        </div>
+        <h3 class="tk-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</h3>
+        <div class="tk-sub">${pillsHTML(t)}<span class="tk-details">${taskDetails(t)}</span></div>
         <div class="tk-meta">${metaHTML(t)}</div>
-        <div class="tk-sub">${protoLine(t)}</div>
       </div>
       <div class="tk-acts">
-        ${primary}
-        <button class="icon-btn lg" data-act="folder" data-id="${t.id}" title="打开所在目录" data-tip="打开目录">${ICON.folder}</button>
-        <button class="icon-btn lg" data-act="copy" data-id="${t.id}" title="复制下载链接" data-tip="复制链接">${ICON.link}</button>
-        <button class="icon-btn lg danger" data-act="remove" data-id="${t.id}" title="移除任务（先进回收站，可恢复）" data-tip="移除到回收站">${ICON.close}</button>
+        <button class="tk-btn primary" data-act="${primaryAction}" data-id="${t.id}">${primaryContent}</button>
+        <div class="tk-act-group">
+          <button class="icon-btn lg" data-act="folder" data-id="${t.id}" aria-label="打开下载目录" data-tip="打开目录">${ICON.folder}</button>
+          <button class="icon-btn lg" data-act="copy" data-id="${t.id}" aria-label="复制下载链接" data-tip="复制链接">${ICON.link}</button>
+        </div>
+        <button class="icon-btn lg danger" data-act="remove" data-id="${t.id}" aria-label="移到回收站" data-tip="移到回收站">${ICON.trash}</button>
       </div>
     </div>
-    ${cabHTML(t)}
+    ${showsProgress ? fragmentProgressHTML(t, groups) : ''}
   </article>`;
 }
 
 function paintTaskList(list, visible) {
-  list.innerHTML = visible.map(taskHTML).join('');
+  list.innerHTML = visible.map(t => taskHTML(t)).join('');
   taskNodes = new Map();
   visible.forEach((t, i) => {
     const n = list.children[i];
@@ -316,55 +356,59 @@ function patchTaskNode(node, t) {
 
   const p = pct(t);
   const numEl = node.querySelector('.cab-num');
-  const numTxt = `${bytes(t.done || 0)} <em>/ ${bytes(t.total || 0)}</em>`;
+  const numTxt = downloadedLabel(t);
   if (numEl && numEl.innerHTML !== numTxt) numEl.innerHTML = numTxt;
 
   const pctEl = node.querySelector('.cab-pct');
-  const pctTxt = totalPctLabel(p);
+  const pctTxt = p !== null ? totalPctLabel(p) : '已下载';
   if (pctEl && pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
 
-  const fill = node.querySelector('.cab-bar > i');
+  const bar = node.querySelector('.cab-bar');
+  if (bar && p !== null) bar.setAttribute('aria-valuenow', p.toFixed(1));
+  else if (bar) bar.removeAttribute('aria-valuenow');
+  const fill = bar?.firstElementChild;
   if (fill) {
-    const w = p.toFixed(2) + '%';
+    const w = (p ?? 0).toFixed(2) + '%';
     if (fill.style.width !== w) fill.style.width = w;
+    fill.style.setProperty('--hue', (p ?? 0) * 1.42);
   }
 
-  const segs = segsOf(t);
-  const multi = segs.length > 1;
-  const cells = node.querySelectorAll('.cab-cells .cell');
-  const paint = (cell, st, inner) => {
-    const cls = `cell ${st}`;
-    if (cell.className !== cls) cell.className = cls;
-    const left = inner.toFixed(2) + '%';
-    if (cell.style.getPropertyValue('--left') !== left) cell.style.setProperty('--left', left);
-    const tip = String(Math.round(140 * Math.pow(Math.min(100, inner) / 100, 0.72)));
-    if (cell.style.getPropertyValue('--tip') !== tip) cell.style.setProperty('--tip', tip);
-  };
-  if (multi) {
-    if (cells.length !== segs.length) { node.dataset.sig = ''; return patchTaskNode(node, t); }
-    segs.forEach((sg, i) => {
-      const st = stripState(sg, t);
-      const inner = st === 'ok' ? 100 : (sg.total ? Math.min(100, (sg.done || 0) / sg.total * 100) : p);
-      paint(cells[i], st, inner);
-    });
-  } else if (cells[0]) {
-    paint(cells[0], stripState({ done: t.done, total: t.total, status: '' }, t), p);
-  }
-
-  const calEl = node.querySelector('.cab-cal');
-  if (calEl) {
-    const total = t.total || 0;
-    const block = multi && total ? bytes(Math.round(total / segs.length)) : '';
-    const txt = t.status === 'done'
-      ? '物理文件完整度 100% · 无重写'
-      : t.status === 'error'
-        ? `已停下 · 已下的 ${bytes(t.done || 0)} 保留`
-        : t.status === 'paused'
-          ? '已暂停 · 断点已保存'
-          : multi
-            ? `${segs.length} 段并行 · 每段 ≈ ${block || '…'}`
-            : '单连接直写';
-    if (calEl.textContent !== txt) calEl.textContent = txt;
+  const status = node.querySelector('.cab-state');
+  if (status) status.textContent = progressStatus(t);
+  const parts = node.querySelector('.cab-parts');
+  if (parts) {
+    const groups = taskProgressGroups(t);
+    const count = node.querySelector('.cab-complete');
+    const summary = groups[0]?.summary || '';
+    if (count.textContent !== summary) count.textContent = summary;
+    const layout = fragmentLayout(groups);
+    if (parts.dataset.layout !== layout) {
+      parts.dataset.layout = layout;
+      parts.classList.toggle('hidden', !groups.length);
+      parts.innerHTML = segmentGroupsHTML(groups, t);
+    } else {
+      const groupsInNode = parts.querySelectorAll('.cab-group');
+      groups.forEach((group, index) => {
+        const groupNode = groupsInNode[index];
+        const detail = groupNode.querySelector('.cab-group-label span');
+        if (detail && detail.textContent !== group.detail) detail.textContent = group.detail;
+        groupNode.querySelectorAll('.cell').forEach((cell, slot) => {
+          const segment = group.rows[slot];
+          if (cell.dataset.fragment !== String(segment?.idx ?? '')) {
+            cell.outerHTML = segmentCellHTML(segment, slot, t);
+            return;
+          }
+          const next = segmentProgress(segment, t);
+          const className = `cell ${next.status}${next.moving ? ' flow' : ''}`;
+          if (cell.className !== className) cell.className = className;
+          cell.style.setProperty('--left', next.width.toFixed(2) + '%');
+          cell.style.setProperty('--hue', next.width * 1.42);
+          cell.toggleAttribute('data-unknown', !!segment && !segment.total && next.status !== 'ok');
+          cell.title = next.tip;
+          if (cell.lastElementChild.textContent !== next.label) cell.lastElementChild.textContent = next.label;
+        });
+      });
+    }
   }
   return node;
 }
@@ -413,7 +457,6 @@ function renderCounts() {
     el.classList.toggle('on', state.kinds.has(el.dataset.kind));
   });
   syncTabs();
-  document.getElementById('qCount').textContent = `${down} 个运行中`;
   syncActions(live);
 }
 
@@ -484,12 +527,6 @@ function renderTasks() {
     }
   }
   const fb = document.getElementById('filterBar');
-  // 页头标题跟着视图走：进「任务归档」时不能还写着「嗅探与下载」
-  const pt = document.getElementById('pageTitle');
-  if (pt) {
-    const txt = state.view === 'done' ? '任务归档' : '嗅探与下载';
-    if (pt.textContent !== txt) pt.textContent = txt;
-  }
   if (filtering) {
     const bits = [];
     if (state.view === 'downloading') bits.push('下载中');
@@ -525,7 +562,7 @@ function resLabel(h) {
 
 function qCardHTML(q, i) {
   return `
-  <button class="q-card ${i === state.sel ? 'sel' : ''}" data-q="${i}">
+  <button type="button" class="q-card ${i === state.sel ? 'sel' : ''}" data-q="${i}" aria-pressed="${i === state.sel}">
     <span class="q-radio"></span>
     <span class="q-info">
       <span class="q-label">${esc(q.head || '原文件')}</span>
@@ -542,18 +579,21 @@ function renderAnalysis() {
   panel.classList.remove('hidden');
   document.getElementById('anName').textContent = a.name ? ' ' + a.name : '';
   document.getElementById('anNote').textContent = a.ok
-    ? (a.source === 'ytdlp' ? '已自动解析 · 清晰度可切换' : '直链探测完成 · 可立即下载')
-    : (a.error || '解析失败，仍可直接下载');
+    ? (a.source === 'ytdlp' ? '选择清晰度和格式，再开始下载' : '下载原文件')
+    : (a.error || '解析失败');
+  document.getElementById('anOptions').classList.toggle('hidden', !a.ok);
+  document.getElementById('videoConnections').classList.toggle('hidden', !a.ok || a.source !== 'ytdlp');
+  if (!a.ok) return;
 
   let cards = [];
   const qs = a.qualities || [];
   if (qs.length) {
     cards = qs.map((q) => {
       const h = q.height || 0;
-      const fps = /60fps/.test(q.label || '') ? ' 60FPS' : '';
+      const fps = (q.label || '').match(/\b(\d+)fps\b/i)?.[1];
       const ext = (String(q.label || '').split('·').pop() || a.fmt || '').trim();
       return {
-        head: resLabel(h) + (h >= 2160 ? ' HDR' : '') + fps,
+        head: resLabel(h) + (q.hdr ? ' HDR' : '') + (fps ? ' · ' + fps + ' fps' : ''),
         sub: ext,                       // 体积只在右侧出现一次，别同一张卡写两遍
         sizeText: q.size ? bytes(q.size) : '',
         id: q.id,
@@ -584,38 +624,59 @@ function demoAnalyze(u) {
   return { ok: true, name, size: 0, fmt: ext || 'URL', kind, height: null, source: 'http', qualities: [], error: null };
 }
 
-/* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起）统一在这里落地 */
+/* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起 / 浏览器扩展）统一在这里落地 */
 function handleExternal(url, autoStart) {
   const u = (url || '').trim();
   if (!u) return;
+  if (parsing || adding || state.analysis?.source === 'ytdlp') {
+    state.pendingExternal.push({ url: u, autoStart });
+    return;
+  }
   setPage('queue');
   const input = document.getElementById('urlInput');
   input.value = u;
-  toast(u.startsWith('magnet:') ? '收到磁力链接，正在解析' : '收到下载链接，正在解析');
-  if (autoStart) state.externalStart = true;
-  analyze();
+  input.focus();
+  input.select();
+  toast(u.startsWith('magnet:') ? '收到磁力链接，正在解析' : '收到浏览器链接，正在解析');
+  analyze(autoStart);
 }
 
 let parsing = false;
 let adding = false;
 
-async function analyze() {
+function clearAnalysis() {
+  state.analysis = null;
+  state.analysisUrl = '';
+  renderAnalysis();
+}
+
+function showNextExternal() {
+  if (parsing || adding || state.analysis?.source === 'ytdlp') return;
+  const next = state.pendingExternal.shift();
+  if (next) handleExternal(next.url, next.autoStart);
+}
+
+async function analyze(autoStart = true) {
   const u = document.getElementById('urlInput').value.trim();
   if (!u) { toast('先粘一个链接再解析'); focusUrl(); return; }
-  if (parsing) return;
+  if (parsing || adding) return;
   if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
   const btn = document.getElementById('btnParse');
   parsing = true;
   btn.disabled = true; btn.textContent = '解析中…';
-  document.getElementById('analysis').classList.add('hidden');
+  clearAnalysis();
   try {
     const a = TAURI ? await inv('analyze_url', { url: u }) : demoAnalyze(u);
-    state.analysis = a; state.sel = 0;
+    if (document.getElementById('urlInput').value.trim() !== u) return;
+    state.analysis = a;
+    state.analysisUrl = u;
+    state.sel = 0;
+    document.getElementById('videoConnectionLimit').value = '';
     renderAnalysis();
-    if (state.externalStart) {
-      // 扩展里点的下载：解析成功就立刻排进队列开始下
-      state.externalStart = false;
-      if (a && a.ok) startDownload();
+    if (TAURI && autoStart === true && a?.ok && a.directDownload) {
+      await startDownload();
+    } else if (a?.source === 'ytdlp') {
+      document.getElementById('anHeading').focus();
     }
   } catch (e) {
     toast('解析失败：' + (e.message || e));
@@ -623,6 +684,8 @@ async function analyze() {
     parsing = false;
     btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析`;
     syncActions();
+    // 解析期间用户又点了一次「下载」：把刚存下的那条链接接着处理
+    if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
   }
 }
 
@@ -638,10 +701,15 @@ function focusUrl() {
 }
 
 async function startDownload() {
-  const u = document.getElementById('urlInput').value.trim();
-  if (!u) { focusUrl(); return; }
-  if (adding) return;
+  const u = state.analysisUrl;
+  const a = state.analysis;
+  if (adding || !a?.ok || !u || document.getElementById('urlInput').value.trim() !== u) return;
+  const card = state.cards?.[state.sel];
+  const sel = card?.id || null;
+  const connectionLimit = a.source === 'ytdlp' ? Number(document.getElementById('videoConnectionLimit').value) || null : null;
+  const button = document.getElementById('btnStart');
   adding = true;
+  button.disabled = true;
   try {
     // 去重必须对着后端最新队列判断：本地 state 有轮询延迟，
     // 之前就是拿着过期快照放行，结果 toast 说"已在队列"、后端又加了一条
@@ -651,83 +719,51 @@ async function startDownload() {
         if (Array.isArray(fresh)) state.tasks = fresh;
       } catch (_) { }
     }
-    const existing = state.tasks.find(t => t.url === u && t.status !== 'removed');
+    const existing = state.tasks.find(t => t.url === u && t.status !== 'removed' &&
+      (a.source !== 'ytdlp' || !sel || t.sel === sel));
     if (existing) {
-      toast('这个链接已经在队列里了，去队列里点它就行');
-      state.analysis = null;
-      document.getElementById('analysis').classList.add('hidden');
+      toast(sel ? '这个清晰度已在队列中，可以选择其他清晰度' : '这个链接已经在队列里了');
+      if (!sel) clearAnalysis();
       return;
     }
-    const cards = state.cards || [];
-    const card = cards[state.sel] || null;
-    const a = state.analysis || {};
-    const sel = card ? card.id : null;
     const pickExt = String((card && card.ext) || a.fmt || '').toUpperCase();
     const kind = /^(MP3|M4A|FLAC|WAV|OPUS|AAC)$/.test(pickExt) ? 'audio' : (a.kind || null);
     // 把解析到的标题/类型/体积一并交给后端，任务卡才不会显示成 URL 尾巴和 0 B
     await inv('add_task', {
-      url: u, dir: null, sel,
-      name: a.name || null,
+      url: u, dir: null, sel, connectionLimit,
+      name: sel && a.name && pickExt ? a.name.replace(/\.[^.]+$/, '.' + pickExt.toLowerCase()) : (a.name || null),
       kind,
       fmt: pickExt || null,
       total: (card && card.size) || 0,
       res: (card && card.head) || null,
     });
     toast('已加入下载队列');
-    state.analysis = null;
-    document.getElementById('analysis').classList.add('hidden');
-    document.getElementById('urlInput').value = '';
+    if (state.analysisUrl === u) clearAnalysis();
     refresh();
   } catch (e) {
     toast('添加失败：' + (e.message || e));
   } finally {
     adding = false;
+    button.disabled = false;
+    if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
   }
 }
 
 /* ---------------- 统计与面板 ---------------- */
 function renderStats() {
   const s = state.stats || {};
-  const live = liveTasks();
-  let activeSegs = 0;
-  for (const t of live) if (t.status === 'active') activeSegs += Math.max(1, (t.segments || []).length);
-
   setText('statDown', speed(s.downloadSpeed || 0));
-  setText('statThreads', activeSegs);
+  document.getElementById('speedStatus').classList.toggle('hidden', !(s.downloadSpeed > 0));
   const diskEl = document.getElementById('statDisk');
   if (diskEl) {
     const dir = s.dir || '--';
     if (diskEl.textContent !== dir) diskEl.textContent = dir;
     if (diskEl.title !== (s.dir || '')) diskEl.title = s.dir || '';
   }
-  setText('statFree', s.freeSpace ? bytes(s.freeSpace) : '--');
 
-  const pill = document.getElementById('enginePill');
-  pill.classList.toggle('off', !s.engine);
-  const pillText = pill.querySelector('b');
-  if (pillText && pillText.textContent !== (s.engine ? '引擎已激活' : '引擎未连接')) {
-    pillText.textContent = s.engine ? '引擎已激活' : '引擎未连接';
-  }
-
-  const th = (state.settings && state.settings.threads) || 8;
-  const cc = (state.settings && state.settings.concurrency) || 3;
-  const poolNow = Math.min(activeSegs, th * cc);
-  setText('poolNow', poolNow);
-  setText('poolNow2', poolNow);
-  setText('poolMax', th * cc);
-  setText('poolMax2', th * cc);
-  setText('segCount', th);
-
-  // 侧栏存储卡
-  const total = s.totalSpace || 0, used = s.usedSpace || 0;
-  const p = total ? Math.round((used / total) * 100) : 0;
-  setText('diskPct', total ? p + '%' : '--%');
-  const diskBar = document.getElementById('diskBar');
-  const diskW = (total ? p : 0) + '%';
-  if (diskBar && diskBar.style.width !== diskW) diskBar.style.width = diskW;
-  setText('diskUsed', total ? bytes(used) : '--');
-  setText('diskTotal', total ? bytes(total) : '--');
-
+  const free = state.stats?.freeSpace;
+  document.getElementById('diskFreeStatus').classList.toggle('hidden', !state.stats?.totalSpace);
+  setText('statFree', bytes(free || 0));
   const es = document.getElementById('engineState');
   if (es) {
     const txt = s.engine ? '运行中' : '不可用';
@@ -1042,6 +1078,7 @@ async function saveSettings(patch) {
 
 /* ---------------- 页面与弹窗 ---------------- */
 function syncTabs() {
+  document.getElementById('btnSniff').setAttribute('aria-pressed', String(state.page === 'sniff'));
   document.querySelectorAll('#sideNav .side-item').forEach(el => {
     let active = false;
     if (el.dataset.page === 'sniff') active = state.page === 'sniff';
@@ -1143,7 +1180,7 @@ async function refresh() {
 function bindGlobalDrag(appWin) {
   if (!TAURI) return;   // 浏览器预览没有窗口 API
 
-  const BLOCK = 'input, textarea, select, button, a, label, [contenteditable="true"], [data-nodrag], .no-drag';
+  const BLOCK = 'input, textarea, select, button, summary, a, label, [contenteditable="true"], [data-nodrag], .no-drag';
   const DRAG_T = 4;
   const dpr = window.devicePixelRatio || 1;
   let pend = null;
@@ -1297,6 +1334,20 @@ function bindEvents() {
   if (kbdHint && !/Mac|iPhone|iPad/.test(navigator.platform || '')) kbdHint.textContent = 'Ctrl K';
 
   // 侧栏
+  const toolsMenu = document.getElementById('topTools');
+  document.getElementById('btnSniff').addEventListener('click', () => {
+    toolsMenu.open = false;
+    setPage(state.page === 'sniff' ? 'queue' : 'sniff');
+  });
+  toolsMenu.addEventListener('click', event => {
+    if (event.target.closest('button')) toolsMenu.open = false;
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!toolsMenu.contains(event.target)) toolsMenu.open = false;
+  });
+  toolsMenu.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { toolsMenu.open = false; toolsMenu.querySelector('summary').focus(); }
+  });
   document.getElementById('sideNav').addEventListener('click', e => {
     const b = e.target.closest('.side-item');
     if (!b) return;
@@ -1319,9 +1370,12 @@ function bindEvents() {
   });
 
   // 输入与解析
-  document.getElementById('btnParse').addEventListener('click', analyze);
+  document.getElementById('btnParse').addEventListener('click', () => analyze());
   const urlInput = document.getElementById('urlInput');
-  urlInput.addEventListener('input', () => syncActions());
+  urlInput.addEventListener('input', () => {
+    if (state.analysisUrl && state.analysisUrl !== urlInput.value.trim()) clearAnalysis();
+    syncActions();
+  });
   urlInput.addEventListener('paste', () => setTimeout(syncActions, 0));
   document.getElementById('urlInput').addEventListener('keydown', e => { if (e.key === 'Enter') analyze(); });
   document.getElementById('btnPaste').addEventListener('click', async () => {
@@ -1334,12 +1388,22 @@ function bindEvents() {
       } else toast('剪贴板里没有文本');
     } catch (e) { toast('读不到剪贴板：' + (e.message || e)); }
   });
+  const connectionLimit = document.getElementById('videoConnectionLimit');
+  for (let connections = 2; connections <= 16; connections += 1) {
+    connectionLimit.add(new Option(connections + ' 路', String(connections)));
+  }
   document.getElementById('btnStart').addEventListener('click', startDownload);
+  document.getElementById('btnCloseAnalysis').addEventListener('click', () => {
+    clearAnalysis();
+    document.getElementById('urlInput').focus();
+    showNextExternal();
+  });
   document.getElementById('qList').addEventListener('click', e => {
     const b = e.target.closest('[data-q]');
     if (!b) return;
     state.sel = +b.dataset.q;
     renderAnalysis();
+    document.querySelector('#qList .q-card.sel')?.focus();
   });
 
   // 队列操作
@@ -1350,6 +1414,7 @@ function bindEvents() {
     const t = state.tasks.find(x => x.id === id);
     try {
       if (act === 'play') await inv('open_task_file', { id });
+      else if (act === 'redownload') await inv('redownload_task', { id });
       else if (act === 'folder') await inv('open_task_dir', { id });
       else if (act === 'copy') { if (t) { await inv('write_clipboard', { text: t.url }); toast('链接已复制'); } }
       else if (act === 'pause') await inv('pause_task', { id });
@@ -1436,6 +1501,11 @@ function bindEvents() {
   document.getElementById('btnCheckUpd').addEventListener('click', () => checkUpdate(true));
   const REPO = 'https://github.com/logicloop86/FastSave';
   document.getElementById('btnRepo').addEventListener('click', () => inv('open_url', { url: REPO }).catch(() => { }));
+  document.getElementById('topRepo').addEventListener('click', event => {
+    if (!TAURI) return;
+    event.preventDefault();
+    inv('open_url', { url: event.currentTarget.href }).catch(() => toast('无法打开 GitHub'));
+  });
   document.getElementById('btnIssue').addEventListener('click', () => inv('open_url', { url: REPO + '/issues/new' }).catch(() => { }));
 
   // 后台 / 开机启动开关：点一下即存，失败回滚
@@ -1495,12 +1565,13 @@ function bindEvents() {
         refresh();
       } catch (er) { toast(String(er.message || er)); }
     });
-    evtApi.listen('fs-external', e => handleExternal(String(e.payload || '')));
-  // 浏览器扩展里点「下载当前视频」= 明确要下，落地后解析完直接开始，不再等用户二次确认
-  evtApi.listen('fs-grab', e => handleExternal(String(e.payload || ''), true));
-  }
-  if (TAURI) {
-    inv('take_pending_url').then(u => { if (u) handleExternal(u); }).catch(() => { });
+    const receive = async () => {
+      const links = await inv('take_pending_links');
+      for (const link of links) handleExternal(link.url, link.grab);
+    };
+    // 先订阅，再取启动时累积的请求。由后端一次取走，避免重复解析。
+    evtApi.listen('fs-incoming', () => receive().catch(() => {}))
+      .then(receive).catch(() => {});
   }
 
   // 目录选择器
@@ -1512,6 +1583,40 @@ function bindEvents() {
     }
     const b = e.target.closest('[data-dir]');
     if (b) loadDir(b.dataset.dir);
+  });
+  const folderForm = document.getElementById('folderForm');
+  const folderName = document.getElementById('folderName');
+  const folderError = document.getElementById('folderError');
+  document.getElementById('btnNewFolder').addEventListener('click', () => {
+    if (!state.dirBrowse) return;
+    folderError.textContent = '';
+    folderName.value = '';
+    folderForm.classList.remove('hidden');
+    folderName.focus();
+  });
+  document.getElementById('btnCancelFolder').addEventListener('click', () => {
+    folderForm.classList.add('hidden');
+    document.getElementById('btnNewFolder').focus();
+  });
+  folderForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const current = state.dirBrowse;
+    const button = document.getElementById('btnCreateFolder');
+    if (!current || button.disabled) return;
+    button.disabled = true;
+    folderError.textContent = '';
+    try {
+      const next = await inv('create_download_folder', { parent: current.path, name: folderName.value });
+      if (state.dirBrowse !== current) return;
+      state.dirBrowse = next;
+      state.dirShown = DIR_RENDER_LIMIT;
+      renderDirBrowse();
+      document.getElementById('btnDirPick').focus();
+    } catch (error) {
+      folderError.textContent = error.message || String(error);
+    } finally {
+      button.disabled = false;
+    }
   });
   document.getElementById('btnDirUp').addEventListener('click', () => {
     const d = state.dirBrowse;
@@ -1600,6 +1705,7 @@ function pathCrumbs(p) {
 function renderDirBrowse() {
   const d = state.dirBrowse;
   if (!d) return;
+  document.getElementById('folderForm').classList.add('hidden');
   document.getElementById('dirCrumbs').innerHTML = pathCrumbs(d.path)
     .map(c => `<button class="crumb" data-dir="${esc(c.path)}">${esc(c.label)}</button>`)
     .join('<span class="crumb-sep">›</span>');
@@ -1656,7 +1762,9 @@ async function changeDir() {
 /* ---------------- 启动 ---------------- */
 async function boot() {
   bindEvents();
-  setText('verNow', 'v' + await appVersion);
+  const version = 'v' + await appVersion;
+  setText('verNow', version);
+  setText('brandVersion', version);
   if (!TAURI) {
     state.tasks = DEMO_TASKS.slice();
     state.stats = { downloadSpeed: 105 * 1024 * 1024, freeSpace: 128.4 * 1024 * 1024 * 1024, totalSpace: 460 * 1024 * 1024 * 1024, usedSpace: 265 * 1024 * 1024 * 1024, engine: true, ytdlp: true, sniffPort: 17890, dir: '/Users/admin/Downloads' };
