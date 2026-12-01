@@ -2,6 +2,9 @@
 <style>body{background:#111;color:#ddd;font-family:"Microsoft YaHei",sans-serif;padding:24px}
 .card{position:relative;width:720px;background:#1b2030;border-radius:10px;padding:12px;margin-top:16px}
 video{width:100%;height:360px;background:#000;border-radius:6px;display:block}</style></head>
-<body><h2>扩展注入测试</h2><p>下面这个 video 元素的右上角应该出现「下载当前视频」按钮。</p>
+<body><h2>扩展注入测试</h2>
+<p>下面这个 video 元素的右上角应该出现「下载当前视频」按钮。右键链接或图片应能看到 FastSave；点击 mp4 链接应交给 FastSave，而不是浏览器自己下载。按住 Alt 再点则仍由浏览器下载。</p>
+<p><a href="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4">flower.mp4</a></p>
+<p><a href="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4" download="flower.mp4">带 download 属性的 flower.mp4</a></p>
 <div class="card"><video controls src="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"></video></div>
 </body></html>

@@ -3331,7 +3331,29 @@ struct IncomingLink {
     grab: bool,
 }
 
-fn grab_target(page: &str, src: &str) -> Option<String> {
+/// 用户在右键菜单或下载链接上明确点中的地址：直链、磁力都按这条下，
+/// 不再被「当前页是 YouTube」覆盖成视频页。
+fn explicit_grab_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 4000 {
+        return None;
+    }
+    if t.to_ascii_lowercase().starts_with("magnet:?") {
+        return Some(t.to_string());
+    }
+    reqwest::Url::parse(t)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .map(|url| url.to_string())
+}
+
+fn grab_target(page: &str, src: &str, prefer_src: bool) -> Option<String> {
+    // 磁力链没有页面解析这一说，无论从哪来都直接下。
+    if prefer_src || src.trim().to_ascii_lowercase().starts_with("magnet:?") {
+        if let Some(url) = explicit_grab_url(src) {
+            return Some(url);
+        }
+    }
     let page = reqwest::Url::parse(page.trim()).ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
     let src = reqwest::Url::parse(src.trim()).ok()
@@ -3352,15 +3374,16 @@ fn parse_grab_uri(s: &str) -> Option<String> {
     if u.scheme() != "fastsave" || u.host_str() != Some("grab") {
         return None;
     }
-    let (mut src, mut page) = (String::new(), String::new());
+    let (mut src, mut page, mut prefer_src) = (String::new(), String::new(), false);
     for (k, v) in u.query_pairs() {
         match k.as_ref() {
             "src" => src = v.into_owned(),
             "page" | "pageUrl" => page = v.into_owned(),
+            "prefer" => prefer_src = v.eq_ignore_ascii_case("src"),
             _ => {}
         }
     }
-    grab_target(&page, &src)
+    grab_target(&page, &src, prefer_src)
 }
 
 /// 命令行里带的“下载链接”：open-with / 默认磁力链接 / 拖到 exe 上都会走这里，
@@ -3514,7 +3537,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     .and_then(|v| {
                         let page = v.get("pageUrl").and_then(Value::as_str).unwrap_or("");
                         let src = v.get("src").and_then(Value::as_str).unwrap_or("");
-                        grab_target(page, src)
+                        let prefer_src = v
+                            .get("prefer")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("src"));
+                        grab_target(page, src, prefer_src)
                     });
                 match link {
                     Some(u) => {
@@ -3940,6 +3967,48 @@ pub fn run() {
 }
 
 
+
+/* ============================ 扩展交给主程序的链接 ============================ */
+#[cfg(test)]
+mod grab_tests {
+    use super::*;
+
+    #[test]
+    fn youtube_page_wins_when_the_click_is_not_a_direct_link() {
+        let got = grab_target(
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?id=1",
+            false,
+        )
+        .unwrap();
+        assert!(got.contains("youtube.com/watch?v=abcdefghijk"), "{got}");
+    }
+
+    #[test]
+    fn prefer_src_keeps_the_file_link() {
+        let src = "https://cdn.example.com/files/demo.zip";
+        let got = grab_target("https://www.youtube.com/watch?v=abcdefghijk", src, true).unwrap();
+        assert_eq!(got, src);
+    }
+
+    #[test]
+    fn empty_src_falls_back_to_the_page() {
+        let got = grab_target("https://www.bilibili.com/video/BV1xx411c7mD", "", true).unwrap();
+        assert!(got.contains("bilibili.com/video/BV1xx411c7mD"), "{got}");
+    }
+
+    #[test]
+    fn magnet_is_accepted_from_the_context_menu() {
+        let src = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(grab_target("https://example.com/torrents", src, false).as_deref(), Some(src));
+    }
+
+    #[test]
+    fn grab_uri_prefer_src_overrides_the_youtube_page() {
+        let uri = "fastsave://grab?pageUrl=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabcdefghijk&src=https%3A%2F%2Fcdn.example.com%2Fa.zip&prefer=src";
+        assert_eq!(parse_grab_uri(uri).as_deref(), Some("https://cdn.example.com/a.zip"));
+    }
+}
 
 /* ============================ 目录浏览回归测试 ============================ */
 #[cfg(test)]

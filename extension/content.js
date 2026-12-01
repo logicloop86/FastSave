@@ -132,6 +132,116 @@
     }
   }
 
+  /* ---------------- 点击下载链接：直接交给 FastSave，不再走浏览器自己的下载 ---------------- */
+
+  const sentAt = new Map();
+  const DOWNLOAD_EXT = new Set([
+    'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'iso', 'img', 'dmg', 'pkg',
+    'exe', 'msi', 'apk', 'deb', 'rpm', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+    'mp4', 'mkv', 'webm', 'avi', 'mov', 'flv', 'wmv', 'm4v', 'mp3', 'flac', 'm4a', 'wav',
+    'aac', 'ogg', 'opus', 'gguf', 'bin', 'torrent', 'epub', 'srt',
+  ]);
+  const PAGE_EXT = new Set([
+    'html', 'htm', 'php', 'asp', 'aspx', 'jsp', 'js', 'css', 'json',
+    'm3u8', 'mpd', 'ts', 'm4s', 'xml', 'svg',
+  ]);
+
+  function fileExt(name) {
+    const leaf = String(name || '').split(/[\\/]/).pop().split(/[?#]/)[0];
+    const dot = leaf.lastIndexOf('.');
+    return dot > 0 ? leaf.slice(dot + 1).toLowerCase() : '';
+  }
+
+  function isDownloadHref(href, anchor) {
+    if (/^magnet:\?/i.test(href || '')) return true;
+    let url;
+    try { url = new URL(href, location.href); } catch (e) { return false; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    const ext = fileExt(url.pathname);
+    if (DOWNLOAD_EXT.has(ext)) return true;
+    if (anchor && anchor.hasAttribute('download')) {
+      const suggested = fileExt(anchor.getAttribute('download') || '');
+      if (suggested && PAGE_EXT.has(suggested)) return false;
+      if (!suggested && PAGE_EXT.has(ext)) return false;
+      return true;
+    }
+    return false;
+  }
+
+  function isLinkNode(node) {
+    if (!node || !node.tagName || !node.href) return false;
+    const tag = node.tagName.toLowerCase();
+    return tag === 'a' || tag === 'area';
+  }
+
+  function linkNodeFrom(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    for (const node of path) if (isLinkNode(node)) return node;
+    return null;
+  }
+
+  function linkTitle(anchor) {
+    const named = (anchor.getAttribute('download') || '').trim();
+    if (named) return named.slice(0, 500);
+    return (anchor.textContent || anchor.alt || '').trim().replace(/\s+/g, ' ').slice(0, 500);
+  }
+
+  function recentlyHanded(url) {
+    const now = Date.now();
+    const prev = sentAt.get(url) || 0;
+    sentAt.set(url, now);
+    return now - prev < 1200;
+  }
+
+  function onWindows() {
+    return /^win/i.test(navigator.userAgentData?.platform || navigator.platform);
+  }
+
+  async function handoff(target) {
+    if (!target.src || recentlyHanded(target.src)) return;
+    chrome.runtime.sendMessage({ type: 'claim-download', url: target.src }).catch(() => {});
+    if (onWindows()) {
+      launchApp(target);
+      toast('已交给 FastSave 下载');
+      return;
+    }
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target });
+      if (result && result.ok) toast('已交给 FastSave 下载');
+      else {
+        chrome.runtime.sendMessage({ type: 'release-download', url: target.src }).catch(() => {});
+        toast((result && result.error) || '连不上 FastSave，改由浏览器下载');
+        location.assign(target.src);
+      }
+    } catch (e) {
+      chrome.runtime.sendMessage({ type: 'release-download', url: target.src }).catch(() => {});
+      toast('连不上 FastSave，改由浏览器下载');
+      location.assign(target.src);
+    }
+  }
+
+  function onDownloadClick(event) {
+    if (event.defaultPrevented) return;
+    const anchor = linkNodeFrom(event);
+    if (!anchor || !isDownloadHref(anchor.href, anchor)) return;
+    // Alt 按住再点：这次留给浏览器自己下，算作一个出口。
+    if (event.altKey) {
+      chrome.runtime.sendMessage({ type: 'allow-browser-download', url: anchor.href }).catch(() => {});
+      return;
+    }
+    const activated = event.type === 'auxclick' ? event.button === 1 : event.button === 0 || event.button == null;
+    if (!activated) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    handoff({
+      pageUrl: location.href,
+      src: anchor.href,
+      title: linkTitle(anchor),
+      prefer: 'src',
+    });
+  }
+
   /* ---------------- 视频右上角按钮：只在悬停 / 正在播放的那个视频上出现 ---------------- */
 
   function rectOf(video) {
@@ -279,6 +389,14 @@
     found.forEach(v => attach(v));
     cornerBadge();
     placeActive();
+  }
+
+  document.addEventListener('click', onDownloadClick, true);
+  document.addEventListener('auxclick', onDownloadClick, true);
+  if (window.top === window.self) {
+    chrome.runtime.onMessage.addListener(msg => {
+      if (msg && msg.type === 'toast' && msg.text) toast(msg.text);
+    });
   }
 
   scan();

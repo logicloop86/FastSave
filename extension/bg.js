@@ -102,6 +102,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     grab(msg).then(sendResponse);
     return true;
   }
+  if (msg && msg.type === 'claim-download') {
+    rememberClaim(msg.url);
+    return;
+  }
+  if (msg && msg.type === 'release-download') {
+    forgetClaim(msg.url);
+    return;
+  }
+  if (msg && msg.type === 'allow-browser-download') {
+    bypassDownloadUntil = Date.now() + 4000;
+  }
 });
 
 async function grab(msg) {
@@ -109,8 +120,10 @@ async function grab(msg) {
     pageUrl: (msg.pageUrl || '').slice(0, 4000),
     src: (msg.src || '').slice(0, 4000),
     title: (msg.title || '').slice(0, 500),
+    prefer: msg.prefer === 'src' ? 'src' : '',
   });
   const deadline = Date.now() + (msg.waitForApp ? 20000 : 0);
+  let triedLaunch = false;
   while (true) {
     try {
       const res = await fetch('http://127.0.0.1:17899/grab', {
@@ -120,12 +133,192 @@ async function grab(msg) {
       });
       return await res.json();
     } catch (error) {
+      // 右键菜单发生在 service worker 里，没有页面可以跳 fastsave://。
+      // 协议本身会把链接交给已运行的实例，或把主程序拉起来，所以这里不再补一次 POST。
+      if (msg.launch && !triedLaunch) {
+        triedLaunch = true;
+        if (await openProtocol(msg)) return { ok: true };
+      }
       if (Date.now() >= deadline) {
         return { ok: false, error: '连不上 FastSave，请确认程序已安装并允许浏览器打开它' };
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }
   }
+}
+
+function toastTab(tabId, text) {
+  if (tabId == null || tabId < 0 || !text) return;
+  chrome.tabs.sendMessage(tabId, { type: 'toast', text }).catch(() => {});
+}
+
+async function openProtocol(msg) {
+  const query = new URLSearchParams({
+    pageUrl: msg.pageUrl || '',
+    src: msg.src || '',
+    title: (msg.title || '').slice(0, 500),
+    prefer: msg.prefer === 'src' ? 'src' : '',
+  });
+  try {
+    const tab = await chrome.tabs.create({ url: 'fastsave://grab?' + query.toString(), active: false });
+    if (tab && tab.id != null) setTimeout(() => chrome.tabs.remove(tab.id).catch(() => {}), 1500);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+const claimedDownloads = new Map();
+let bypassDownloadUntil = 0;
+
+function canonicalUrl(url) {
+  const raw = (url || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    u.hash = '';
+    return u.href;
+  } catch (e) {
+    return raw;
+  }
+}
+
+function rememberClaim(url) {
+  const key = canonicalUrl(url);
+  if (key) claimedDownloads.set(key, Date.now() + 10000);
+}
+
+function forgetClaim(url) {
+  const key = canonicalUrl(url);
+  if (key) claimedDownloads.delete(key);
+}
+
+function downloadClaimed(url) {
+  const key = canonicalUrl(url);
+  if (!key) return false;
+  const until = claimedDownloads.get(key) || 0;
+  if (until < Date.now()) {
+    claimedDownloads.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function usableHttp(url) {
+  return /^https?:\/\//i.test(url || '');
+}
+
+function urlFromSelection(text) {
+  const match = (text || '').trim().match(/^(?:https?:\/\/|magnet:\?)\S+/i);
+  return match ? match[0].replace(/[),.;，。；]+$/, '') : '';
+}
+
+function youtubePage(page) {
+  let host = '';
+  try { host = new URL(page).hostname.toLowerCase(); } catch (e) { return false; }
+  return ['youtube.com', 'youtu.be', 'youtube-nocookie.com'].some(domain => host === domain || host.endsWith('.' + domain));
+}
+
+function menuTarget(info, tab) {
+  const page = info.pageUrl || (tab && tab.url) || '';
+  const title = (tab && tab.title) || '';
+  if (info.menuItemId === 'fastsave-link') {
+    if (/^magnet:\?/i.test(info.linkUrl || '') || usableHttp(info.linkUrl)) {
+      return { pageUrl: page, src: info.linkUrl, title, prefer: 'src' };
+    }
+    return null;
+  }
+  if (info.menuItemId === 'fastsave-image') {
+    if (!usableHttp(info.srcUrl)) return null;
+    return { pageUrl: page, src: info.srcUrl, title, prefer: 'src' };
+  }
+  if (info.menuItemId === 'fastsave-media') {
+    if (youtubePage(page) && usableHttp(page)) return { pageUrl: page, src: '', title };
+    if (usableHttp(info.srcUrl)) return { pageUrl: page, src: info.srcUrl, title, prefer: 'src' };
+    if (usableHttp(page)) return { pageUrl: page, src: '', title };
+    return null;
+  }
+  if (info.menuItemId === 'fastsave-selection') {
+    const picked = urlFromSelection(info.selectionText);
+    if (!picked) return null;
+    return { pageUrl: page, src: picked, title, prefer: 'src' };
+  }
+  if (info.menuItemId === 'fastsave-page' && usableHttp(page)) {
+    return { pageUrl: page, src: '', title };
+  }
+  return null;
+}
+
+const MENU_TITLE = '使用 FastSave 下载';
+let menuChain = Promise.resolve();
+
+function installMenus() {
+  menuChain = menuChain.then(async () => {
+    await chrome.contextMenus.removeAll();
+    const pages = ['http://*/*', 'https://*/*'];
+    chrome.contextMenus.create({ id: 'fastsave-link', title: '使用 FastSave 下载链接', contexts: ['link'], documentUrlPatterns: pages });
+    chrome.contextMenus.create({ id: 'fastsave-media', title: '使用 FastSave 下载媒体', contexts: ['video', 'audio'], documentUrlPatterns: pages });
+    chrome.contextMenus.create({ id: 'fastsave-image', title: '使用 FastSave 下载图片', contexts: ['image'], documentUrlPatterns: pages });
+    chrome.contextMenus.create({ id: 'fastsave-selection', title: '使用 FastSave 下载选中链接', contexts: ['selection'], documentUrlPatterns: pages });
+    chrome.contextMenus.create({ id: 'fastsave-page', title: MENU_TITLE + '此页', contexts: ['page'], documentUrlPatterns: pages });
+  }).catch(() => {});
+  return menuChain;
+}
+
+function onMenuClick(info, tab) {
+  const target = menuTarget(info, tab);
+  if (!target) {
+    toastTab(tab && tab.id, info.menuItemId === 'fastsave-selection' ? '选中的文字不是链接' : '没有可用的下载链接');
+    return;
+  }
+  if (target.prefer === 'src') rememberClaim(target.src);
+  grab({ ...target, launch: true }).then(result => {
+    const ok = result && result.ok;
+    if (!ok && target.src) forgetClaim(target.src);
+    toastTab(tab && tab.id, ok ? '已交给 FastSave 下载' : ((result && result.error) || '连不上 FastSave，请确认程序已安装并允许浏览器打开它'));
+  });
+}
+
+function leaveInBrowser(item) {
+  const mime = String(item.mime || '').toLowerCase().split(';')[0].trim();
+  // 普通网页和“图片另存为”仍留给浏览器；真正的附件下载继续交给 FastSave。
+  return mime === 'text/html' || mime === 'application/xhtml+xml' || mime.startsWith('image/');
+}
+
+async function onBrowserDownload(item) {
+  try {
+    if (!item || item.byExtensionId || item.state === 'complete') return;
+    if (bypassDownloadUntil > Date.now()) {
+      bypassDownloadUntil = 0;
+      return;
+    }
+    const url = item.finalUrl || item.url || '';
+    if (!usableHttp(url)) return;
+    // 右键或点击已经交给 FastSave 的，把浏览器里刚冒出来的那一份取消掉。
+    if (downloadClaimed(item.url) || downloadClaimed(item.finalUrl)) {
+      await chrome.downloads.cancel(item.id);
+      await chrome.downloads.erase({ id: item.id });
+      return;
+    }
+    if (leaveInBrowser(item)) return;
+    const name = String(item.filename || '').split(/[\\/]/).pop();
+    const result = await grab({
+      pageUrl: item.referrer || '',
+      src: url,
+      title: name || '',
+      prefer: 'src',
+    });
+    if (!result || !result.ok) return;
+    await chrome.downloads.cancel(item.id);
+    await chrome.downloads.erase({ id: item.id });
+  } catch (e) {}
+}
+
+installMenus();
+chrome.runtime.onInstalled.addListener(installMenus);
+chrome.contextMenus.onClicked.addListener(onMenuClick);
+if (chrome.downloads && chrome.downloads.onCreated) {
+  chrome.downloads.onCreated.addListener(onBrowserDownload);
 }
 
 chrome.tabs.onRemoved.addListener(id => {
