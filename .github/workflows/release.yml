@@ -3,15 +3,26 @@ name: Build release packages
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   windows:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -21,7 +32,7 @@ jobs:
       - name: Verify fresh installation and overwrite
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = $env:RELEASE_TAG.TrimStart('v')
           $installer = Get-Item "src-tauri/target/release/bundle/nsis/FastSave_${version}_x64-setup.exe"
           $expected = (Get-FileHash 'src-tauri/target/release/fastsave-desktop.exe').Hash
           $dir = Join-Path $env:RUNNER_TEMP 'FastSave release test'
@@ -46,6 +57,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -56,7 +69,7 @@ jobs:
       - name: Verify disk image and bundled application
         shell: bash
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=${RELEASE_TAG#v}
           dmg="src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_${version}_universal.dmg"
           mount=$(mktemp -d)
           hdiutil verify "$dmg"
