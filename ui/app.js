@@ -901,7 +901,7 @@ async function updateYtdlp(btn) {
 /* ---------------- 版本与更新 ------------- */
 const UPDATE_API = 'https://api.github.com/repos/logicloop86/FastSave/releases/latest';
 const RELEASES_PAGE = 'https://github.com/logicloop86/FastSave/releases';
-const MY_VERSION = '0.4.0';
+const appVersion = TAURI?.app?.getVersion().catch(() => '0.4.0') ?? Promise.resolve('0.4.0');
 
 function versionOf(i) { return (String(i).match(/\d+/g) || []).map(Number); }
 function isNewer(a, b) {
@@ -926,9 +926,10 @@ function writeUpdCache(info) {
 
 /* 走 WebView 的 fetch（会自动用系统代理），只读 GitHub 公开 releases 接口 */
 async function checkUpdate(manual) {
+  const current = await appVersion;
   if (!manual) {
     const cached = readUpdCache();
-    if (cached) {
+    if (cached?.current === current) {
       state.update = cached;
       if (cached.newer) markNewVersion(cached);
       return;
@@ -945,9 +946,9 @@ async function checkUpdate(manual) {
     const j = await r.json();
     const latest = String(j.tag_name || '').replace(/^v/i, '');
     const info = {
-      current: MY_VERSION,
+      current,
       latest,
-      newer: !!latest && isNewer(latest, MY_VERSION),
+      newer: !!latest && isNewer(latest, current),
       notes: String(j.body || ''),
       url: j.html_url || RELEASES_PAGE,
       published: String(j.published_at || ''),
@@ -1655,6 +1656,7 @@ async function changeDir() {
 /* ---------------- 启动 ---------------- */
 async function boot() {
   bindEvents();
+  setText('verNow', 'v' + await appVersion);
   if (!TAURI) {
     state.tasks = DEMO_TASKS.slice();
     state.stats = { downloadSpeed: 105 * 1024 * 1024, freeSpace: 128.4 * 1024 * 1024 * 1024, totalSpace: 460 * 1024 * 1024 * 1024, usedSpace: 265 * 1024 * 1024 * 1024, engine: true, ytdlp: true, sniffPort: 17890, dir: '/Users/admin/Downloads' };
