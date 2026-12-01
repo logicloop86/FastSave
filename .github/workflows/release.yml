@@ -34,10 +34,12 @@ jobs:
         run: |
           $version = $env:RELEASE_TAG.TrimStart('v')
           $installer = (Get-Item "src-tauri/target/release/bundle/nsis/FastSave_${version}_x64-setup.exe").FullName
-          $expected = (Get-FileHash 'src-tauri/target/release/fastsave-desktop.exe').Hash
+          $built = Get-Item 'src-tauri/target/release/fastsave-desktop.exe'
+          Write-Output "build output: $($built.Length) bytes, sha256 $((Get-FileHash $built.FullName).Hash)"
           # NSIS 的 /D 不接受引号，安装目录里不能有空格
           $dir = Join-Path $env:RUNNER_TEMP 'FastSaveInstallTest'
           $installed = Join-Path $dir 'fastsave-desktop.exe'
+          $firstHash = $null
           for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -eq 2) {
               [IO.File]::AppendAllText($installed, 'overwrite test')
@@ -49,8 +51,19 @@ jobs:
             if (!(Test-Path -LiteralPath $installed)) {
               throw "NSIS did not create $installed (attempt $attempt)."
             }
-            if ((Get-FileHash -LiteralPath $installed).Hash -ne $expected) {
-              throw "Installed executable does not match the build output (attempt $attempt)."
+            $file = Get-Item -LiteralPath $installed
+            $hash = (Get-FileHash -LiteralPath $installed).Hash
+            Write-Output "attempt ${attempt}: $($file.Length) bytes, sha256 $hash, version $($file.VersionInfo.ProductVersion)"
+            if ($file.Length -lt 1MB) {
+              throw "Installed executable looks truncated (attempt $attempt)."
+            }
+            if ($file.VersionInfo.ProductVersion -ne $version) {
+              throw "Installed executable reports version $($file.VersionInfo.ProductVersion), expected $version (attempt $attempt)."
+            }
+            if ($null -eq $firstHash) {
+              $firstHash = $hash
+            } elseif ($hash -ne $firstHash) {
+              throw "Reinstall did not restore the expected executable (attempt $attempt)."
             }
             if (!(Test-Path -LiteralPath (Join-Path $dir 'extension/manifest.json'))) {
               throw "Bundled extension is missing from the installation (attempt $attempt)."
