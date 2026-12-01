@@ -12,7 +12,7 @@
 
 A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.1**.
 
-It puts three things in one window: **multi-threaded Range downloads for direct links**, **video-site parsing and downloading**, and **browser resource sniffing**. The UI is a single-page workbench — the top bar holds the version, the sniff entry point, GitHub and window controls; the main area is "paste a link → pick options → watch the queue"; the status bar shows the download folder and free disk space.
+It puts three things in one window: **multi-threaded Range downloads for direct links**, **video-site parsing and downloading**, and **browser resource sniffing**. The UI is a task table: a custom title bar, a toolbar, categories on the left, and columns for name, size, status, progress, speed and time remaining. The status bar shows the task count, total speed, download folder and free disk space.
 
 Source and feedback: [github.com/logicloop86/FastSave](https://github.com/logicloop86/FastSave) · [Releases](https://github.com/logicloop86/FastSave/releases) · [Issues](https://github.com/logicloop86/FastSave/issues)
 
@@ -20,9 +20,9 @@ Source and feedback: [github.com/logicloop86/FastSave](https://github.com/logicl
 
 ## Screenshots
 
-<p align="center"><img src="docs/main.png" alt="FastSave main window: single-page workbench, shard progress bars and task queue" width="100%"></p>
+<p align="center"><img src="docs/main.png" alt="FastSave main window: toolbar, categories and task table" width="100%"></p>
 
-<p align="center"><em>Main window: a paused video task keeps its 8 shard cells and downloaded bytes; a queued ISO and finished tasks share the same queue.</em></p>
+<p align="center"><em>Main window. The bar is overall progress; an active task also shows one strip for each connection. The tasks in the picture are demo data.</em></p>
 
 <table>
 <tr>
@@ -35,22 +35,22 @@ Source and feedback: [github.com/logicloop86/FastSave](https://github.com/logicl
 </tr>
 </table>
 
-> Screenshots are taken from the real 0.4.1 UI; all sample tasks are demo data.
+> The main screenshot is the current task table; the sample tasks are demo data. The settings and tray screenshots are from v0.4.1, and those two surfaces have not changed.
 
 ---
 
 ## Highlights
 
-- **One window for the whole job**: paste a link to parse it, confirm the download options, and it joins the queue; queue, search, category filters, trash and settings all live on the same page with no drill-down.
+- **One window for the whole job**: the toolbar adds, pauses, resumes, opens and deletes; the sidebar filters by category and kind; the table shows progress. Settings and trash stay in the same window.
 - **Shards are 1:1 with connections, all starting and finishing together**: shard count = connection count (2–16, default 8). A 120 MB file with 8 connections becomes 8 × 15 MB slices that all run and end together — never "first eight first, next eight waiting".
 - **Three engines, chosen automatically**: direct links with Range support use Rust's native sharding; magnets / BT / failed probes go to the bundled aria2; video sites go to yt-dlp. The UI sees one task; the backend picks the lane.
 - **Per-shard resume**: every shard continues from the bytes already written, so pausing and resuming never restarts a whole slice; unfinished tasks are marked paused after an app restart and continue on click.
-- **Failures recover on their own**: a failed shard retries with exponential backoff from 0.6 s (capped at 10 s, up to 200 times), a fully failed round gets two more rounds, and the card says "Interrupted N times, reconnecting in X s".
+- **Failures recover on their own**: a failed shard retries with exponential backoff from 0.6 s (capped at 10 s, up to 200 times), a fully failed round gets two more rounds, and the status says "Interrupted N times, reconnecting in X s".
 - **Resources from your browser can join too**: a Chrome extension POSTs media URLs to a local sniff service, deduplicated by URL; modes are "notify only / queue without starting / start immediately", and automatic take-over only applies to explicit file types such as mp4, mkv, mp3, zip and iso — `m3u8` / `m4s` / `ts` fragments only ever land in the list.
 - **Downloads keep running after you close the window**: it minimizes to the system tray by default, with optional "minimize to tray", autostart and "start hidden"; it also handles `magnet:` links, forwards to a single instance, and supports the `fastsave://` protocol.
 - **External engines are optional, and missing ones degrade gracefully**: aria2c / yt-dlp / ffmpeg are not bundled; they are looked up in "bin folder → bundled resources → PATH", and whatever is missing only disables its own feature — direct-link sharding always works.
 - **Same experience on Windows and macOS**: Windows gets a custom borderless title bar, macOS keeps the native traffic lights; `Ctrl+K` / `⌘K` both focus the search box.
-- **Version and updates built in**: the top bar shows the real version, and the About page checks GitHub Releases, flipping the badge to "new version" when one exists.
+- **Version and updates built in**: the title bar shows the real version. The About page checks GitHub Releases and, when a newer one exists, lists the notes and a download link.
 
 ---
 
@@ -123,24 +123,24 @@ On macOS you can `brew install aria2 yt-dlp ffmpeg`; on Windows download each ex
 
 - **Multi-threaded Range sharding**: a `HEAD` request probes `Content-Length` and `Accept-Ranges` (falling back to `Range: bytes=0-0`), then the file is split by "shards = connections". Connections range from 2 to 16, default 8; every shard starts and finishes together.
 - **Resume**: each shard continues from the bytes already written, so resuming after a pause never re-downloads a whole slice; unfinished tasks are set to paused after a restart and continue on click.
-- **Automatic retry**: a failed shard retries from 0.6 s with exponential backoff (capped at 10 s, up to 200 tries); if a whole round fails the task backs off 3 s / 5 s for two more rounds; yt-dlp tasks retry twice (3 s / 5 s). Cards show "Interrupted N times, reconnecting in X s" or "Retrying in X s · reason".
+- **Automatic retry**: a failed shard retries from 0.6 s with exponential backoff (capped at 10 s, up to 200 tries); if a whole round fails the task backs off 3 s / 5 s for two more rounds; yt-dlp tasks retry twice (3 s / 5 s). Status shows "Interrupted N times, reconnecting in X s" or "Retrying in X s · reason".
 - **Deduplication**: the same URL already queued and neither deleted nor errored will not create another task.
 - **Task lifecycle**: pause / resume / start all / pause all / move to trash / restore / delete permanently / clear completed; failed or completed tasks can be re-downloaded.
 - **Global speed limit**: a token bucket shared across tasks; set 0 in settings for unlimited.
 - **Disk stats**: the status bar reads free space on the download folder's volume.
-- **Thumbnails and badges**: ffmpeg extracts frames, ffprobe reads duration / resolution / codec; missing engines degrade silently.
+- **Type icons**: the table marks a task as video, audio or file. ffmpeg / ffprobe still extract frames, merge audio and video, and read duration, resolution and codec; if they are missing, only that extra information is absent and the download still runs.
 
 ### Videos and web video
 
-- Pasting a web page link parses it first and opens "Download options": quality, format, size, whether it is a direct link, and connections for this task (optionally following the global setting). The task is queued only after "Start download".
+- "Add URL" opens "New download". Paste or type an address and click "Identify": a direct file shows its name and size, a web video lists qualities, and you can change the connection count for this task. The save folder can be overridden for this download only. "Start download" begins immediately; "Download later" adds the task paused.
 - HLS, DASH and new YouTube tasks download fragments concurrently per task (`--concurrent-fragments`), then ffmpeg merges audio and video. Real concurrency depends on fragment count and the origin.
 - **JS runtime for YouTube**: recent yt-dlp needs deno (or node) to solve YouTube signatures. On Windows the first launch downloads deno into the bin folder (~45 MB, via the system proxy, skipped on failure) and passes `--js-runtimes` explicitly. On macOS install `deno` yourself or put `node` on PATH.
-- The progress bar is grouped by shards: each cell owns a fixed shard group and keeps the completed color once it reaches 100%; switching to audio does not reset the finished video track.
+- Progress while downloading is one overall bar, with the percent written on it. When there are two or more connections, a strip underneath shows each one: green is finished, blue is receiving, gray has not started, and a failed slice is marked red. Finished tasks and tasks whose file was deleted hide that strip.
 
 ### Resource sniffing
 
 - A local sniff service listens on `127.0.0.1:17890`; the Chrome extension POSTs media URLs from pages, they are deduplicated by URL and appear on the "Resource sniffing" page.
-- The top bar keeps a "Resource sniffing" entry with a pending count; the queue shows a banner "The extension sniffed N resources, waiting for you" with "Add all" or "Ignore this batch".
+- The left sidebar's Categories include "Sniff" and show the pending count. The table still shows a banner "The extension sniffed N resources, waiting for you" with "Add all" or "Ignore this batch".
 - Three handling modes (Settings → Resource sniffing):
   - **Notify me only**: only adds to the list, download on click (default).
   - **Queue without starting**: creates tasks but leaves them paused until you start.
@@ -153,17 +153,19 @@ On macOS you can `brew install aria2 yt-dlp ffmpeg`; on Windows download each ex
 - **Autostart** and **`magnet:` handler** (double-click a magnet link anywhere and FastSave takes it). Both are Windows-only today; on macOS the toggles do not create system registrations.
 - **Single instance**: a second launch does not open another window; links are forwarded to the running instance.
 - **`fastsave://` protocol**: when the app is closed, the extension's "Download this video" launches it via the protocol and starts the task directly.
-- **Clipboard history**: keeps the last 8 links read from the clipboard; click one to put it back in the input.
-- **Update check**: reads the latest GitHub Releases version (6-hour cache); when a new version exists the top-bar badge turns into "new version", and the About page shows notes and a download link.
+- **Clipboard history**: keeps the last 8 links read from the clipboard. Open it from the title bar and click one to fill the new-download address.
+- **Update check**: reads the latest GitHub Releases version (6-hour cache). When a newer version exists, About lists the notes and a download link. The title bar only shows the current version.
 - **Component status**: settings show the actual aria2c / yt-dlp / ffmpeg versions, and yt-dlp can self-update with one `-U`.
 
 ### UI
 
-- Top bar: brand and real version, `Resource sniffing`, `GitHub`, the `⋯` menu, clipboard and window buttons. Windows uses a custom borderless title bar (drag, maximize and close all in-app); macOS keeps the native traffic lights.
-- Main area: link input (Enter parses), paste, `Parse`; a parse-result card; queue tabs (All / Downloading / Completed) plus a search box; task cards show thumbnail, format badge, percentage, downloaded / total, speed, ETA, source host, shard bar and actions.
-- The `⋯` menu holds four views (downloads, completed, sniffed resources, trash), three category filters (video / audio / files), start all, pause all, clear, and preferences.
+- Title bar: brand and real version, clipboard and window buttons. Windows uses a custom borderless title bar (drag, maximize and close all in-app), not the system title bar, and there is no File / Tasks application menu. macOS keeps the native traffic lights and hides the custom window buttons. GitHub lives on the About page.
+- Toolbar: Add URL, Resume, Pause, Pause all, Delete, Open, Open folder, Clear, Options, and a search box on the right. Pause, Delete and Open enable according to the selected task. Double-clicking a finished task opens the file.
+- Sidebar: Categories are All downloads, Downloading, Completed, Sniff and Trash; Kinds are Video, Audio and Files.
+- Table columns: name, size, status, progress, speed, time remaining. Progress is one overall bar; an unfinished task with more than one connection also shows a strip for each connection.
+- "New download": address, paste, identify, qualities, connections for this task, save folder, plus Cancel, Download later and Start download.
 - Settings is a modal with five panes: download, background & tray, resource sniffing, engines & components, about.
-- Folder picking is an in-app browser: parent, breadcrumbs, common locations, new folder.
+- Folder picking is an in-app browser: parent, breadcrumbs, common locations, new folder. Opened from New download, the chosen folder applies only to that task.
 - `⌘K` (macOS) / `Ctrl+K` (Windows) focuses search; window size is remembered.
 
 ---
@@ -188,8 +190,8 @@ Failure policy:
 | Level | Retry | Notes |
 | --- | --- | --- |
 | Single shard | Exponential backoff from 0.6 s, capped at 10 s, up to 200 tries | Reset when data arrives; downloaded bytes are kept |
-| Whole task (`fast`) | When every shard errors, two more rounds at 3 s / 5 s | Card says "Interrupted N times, reconnecting in X s" |
-| Whole task (`yt-dlp`) | Retryable errors get 2 more tries at 3 s / 5 s | Card says "Retrying in X s · reason" |
+| Whole task (`fast`) | When every shard errors, two more rounds at 3 s / 5 s | Status says "Interrupted N times, reconnecting in X s" |
+| Whole task (`yt-dlp`) | Retryable errors get 2 more tries at 3 s / 5 s | Status says "Retrying in X s · reason" |
 | aria2 | `--max-tries=30 --retry-wait=2` | aria2 retries by itself |
 
 Pause is soft (shards exit at slice boundaries and keep their connections); delete is a hard cancel. Neither triggers automatic reconnects.
@@ -199,23 +201,28 @@ Pause is soft (shards exit at slice boundaries and keep their connections); dele
 ## UI layout
 
 ```
-┌ Top bar ──────────────────────────────────────────────────────────────────┐
-│ ⚡ FastSave v0.4.1     Resource sniffing ⓪   GitHub   ⋯   Clipboard  ─ □ ✕ │
-├───────────────────────────────────────────────────────────────────────────┤
-│ Paste video / page / direct link / magnet                      [Paste] [Parse]
-│                                                                           │
-│ Download options: quality cards × N                            [Start]    │
-│                                                                           │
-│ Active queue   [All N] [Downloading N] [Completed N]            Search ⌘K │
-│ 48px thumb + format badge + percentage + done/total + speed + ETA + shards │
-├───────────────────────────────────────────────────────────────────────────┤
-│ ↓ global rate  ·  folder D:\Downloads (93.7 GB free)          [Change]    │
+┌ Title bar ────────────────────────────────────────────────────────────────┐
+│ FastSave v0.4.1                                          Clipboard  ─ □ ✕ │
+├ Toolbar ──────────────────────────────────────────────────────────────────┤
+│ Add URL  Resume  Pause  Pause all │ Delete  Open  Folder  Clear │ Options   │
+├ Sidebar ────────┬ Task table ─────────────────────────────────────────────┤
+│ Categories      │ Name      Size   Status   Progress        Speed   ETA   │
+│  All            │ file      …      Active   ████ 72%                      │
+│  Downloading    │                             ▓▓▓▓▒░░░  connections        │
+│  Completed      │                                                          │
+│  Sniff          │                                                          │
+│  Trash          │                                                          │
+│ Kinds           │                                                          │
+│  Video Audio Files│                                                     │
+├─────────────────┴─────────────────────────────────────────────────────────┤
+│ N tasks    Total speed    folder                            free space    │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Top bar**: `Resource sniffing` jumps to the sniff page and shows the count; `GitHub` opens the repo; `⋯` holds view switching, category filters and batch actions; the right side has clipboard history and window buttons.
-- **Main area**: the drop zone only takes input and parses, results appear as cards and become tasks only after confirmation; the queue has tabs, search and filter chips.
-- **Status bar**: shows the global rate while downloading, always shows the folder and free space, and the folder button changes it.
+- **Title bar**: version, clipboard history and window buttons. Sniff is in the sidebar; GitHub is on About.
+- **Toolbar**: resume, pause, delete and open the selected task. "Add URL" opens New download; "Options" opens settings.
+- **Task table**: one row per task. Overall progress sits on the green bar; an unfinished task with at least two connections also shows each connection underneath.
+- **Status bar**: always shows the task count, total speed, download folder and free space. The folder button changes the default save location.
 
 ---
 
@@ -264,14 +271,14 @@ Key points:
 ├── .github/workflows/release.yml # dual-platform build + install checks on tags
 ├── extension/                    # Chrome MV3 sniffing extension (load unpacked)
 │   ├── manifest.json
-│   ├── bg.js                     # webRequest watches media, POSTs to 17890
-│   ├── content.js                # injects a download button on videos, uses fastsave://
+│   ├── bg.js                     # context menus, download takeover, webRequest to 17890
+│   ├── content.js                # video button; clicked download links go to FastSave
 │   ├── overlay.css
 │   └── test.html / test2.html    # local sniff test pages
 ├── ui/
-│   ├── index.html                # top bar + drop zone + queue + settings/folder modals
-│   ├── styles.css                # design tokens, layout, shard bars, modals, responsive
-│   └── app.js                    # state, filters, parsing, queue, sniffing, updates
+│   ├── index.html                # title bar + toolbar + task table + new download / settings
+│   ├── styles.css                # design tokens, layout, progress bars, modals, responsive
+│   └── app.js                    # state, filters, parsing, task table, sniffing, updates
 └── src-tauri/
     ├── Cargo.toml
     ├── tauri.conf.json
@@ -367,7 +374,7 @@ The app never downloads these binaries itself (only deno on Windows is fetched a
 | --- | --- | --- |
 | `aria2c` | Magnets / BT / direct links without Range | Those tasks fail; everything else works |
 | `yt-dlp` | YouTube / Bilibili and other video parsing | Video-site parsing fails; direct links still work |
-| `ffmpeg` + `ffprobe` | Thumbnails, audio/video merge, duration / resolution / codec | No thumbnails; video may lack merged audio |
+| `ffmpeg` + `ffprobe` | Frame capture, audio/video merge, duration / resolution / codec | No audio/video merge, and no duration or codec info |
 | `deno` / `node` | Solving YouTube signatures for yt-dlp | Windows fetches deno automatically; macOS needs a manual install |
 
 Network uses the system proxy: the app reads `FASTSAVE_PROXY`, `HTTPS_PROXY` and similar variables, and on Windows also reads WinINET (the settings Clash / v2rayN write).
@@ -399,14 +406,16 @@ Platform differences live in `src-tauri/src/platform.rs` and the window config; 
 
 ## Chrome sniffing extension
 
-`extension/` is an MV3 extension (**FastSave 0.2.4**, same name as the app) that does not need a store listing:
+`extension/` is an MV3 extension (**FastSave 0.2.5**, same name as the app) that does not need a store listing:
 
 1. Open `chrome://extensions` and enable Developer mode.
 2. Click "Load unpacked" and select the repo's `extension/` folder (or use "Settings → Engines & components → Copy extension path" for the packaged copy).
-3. Open a video page: a download button appears at the top-right of the video, and the extension records media requests in the background.
+3. Open a video page and a download button appears at the top-right of the video. The context menu can also send a link, media, image or selected text to FastSave.
 
-The extension does three things:
+The extension does the following:
 
+- Context menu, shown in Chinese: `使用 FastSave 下载链接`, `使用 FastSave 下载媒体`, `使用 FastSave 下载图片`, `使用 FastSave 下载选中链接`, `使用 FastSave 下载此页`.
+- Clicking a typical file-download link hands it to FastSave and cancels the copy that just appeared in the browser. Hold Alt and click to leave that one to the browser. Ordinary web pages and "save image as" are left alone.
 - `content.js` adds a "Download this video" button to `<video>` elements, shown only on the hovered video or the largest playing one, pinned in place so it does not wander with YouTube home previews. Clicking sends the page URL and the real `src` to FastSave.
 - `bg.js` uses `webRequest` to watch media and XHR responses, POSTing audio/video hits to `/sniff`, deduplicated by URL.
 - When the app is not running, the extension launches it with `fastsave://grab?...` and the download starts on arrival; the server rejects reports from extensions older than 0.2.2.
@@ -502,7 +511,15 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## Changelog
 
-### v0.4.1 (current)
+### master (not released)
+
+The version number is still 0.4.1. These changes are on `master` and are not in a new installer yet:
+
+- The main window is now a custom title bar, a toolbar, sidebar categories and a task table. Progress is one overall bar; an unfinished task with more than one connection also shows a strip for each connection.
+- "Add URL" opens New download: identify the address, pick a quality, choose a folder for this task, then start now or download later (the task is created paused).
+- Extension 0.2.5: the context menu sends the target to FastSave, and clicking a typical download link does too. Hold Alt and click to keep the browser download.
+
+### v0.4.1
 
 - The top bar now always shows the resource-sniffing entry, the real version and a GitHub link; the extension reports media to the desktop again and the sniff list deduplicates by URL.
 - The About page checks for updates: reads the latest GitHub Releases version, flips the top-bar badge when one exists, and shows release notes with a download link.
