@@ -10,12 +10,15 @@ const state = {
   sniff: [],
   analysis: null,
   analysisUrl: '',
+  taskDir: null,
+  dirTarget: 'settings',
   sel: 0,
   limit: 40,
   page: 'queue',          // queue | sniff | trash
   view: 'all',            // all | downloading | done
   kinds: new Set(),       // video | audio | doc
   query: '',
+  selectedId: null,
   sniffMuted: false,      // 用户点了「这批先忽略」
   pendingExternal: [],    // 正在解析时接收到的外部链接
 };
@@ -278,49 +281,89 @@ function taskBaseSig(t) {
   ].join('\u0001');
 }
 
-function taskHTML(t) {
+function statusText(t) {
+  if (t.status === 'active' && t.error) return '重连中';
+  return {
+    active: '下载中', paused: '已暂停', done: '已完成',
+    'file-deleted': '已删除', error: '失败', waiting: '排队中', merging: '合并中',
+  }[t.status] || '';
+}
+
+function rowMetrics(t) {
+  const progress = pct(t);
+  const moving = t.status === 'active' || t.status === 'merging';
   const done = t.status === 'done';
-  const deleted = t.status === 'file-deleted';
-  const showsProgress = ['active', 'paused', 'merging'].includes(t.status);
-  const canResume = t.status === 'paused' || t.status === 'error';
-  const actionLabel = t.status === 'error' ? '重试' : (canResume ? '继续' : '暂停');
-  const type = deleted ? 'doc' : tileOf(t);
-  const artwork = t.thumb && !deleted ? `<img src="${esc(t.thumb)}" alt="">` : `<span class="tile-ico">${ICON[deleted ? 'deleted' : type]}</span>`;
-  const thumb = `<div class="tile tile--${type}">
-    ${artwork}${t.res && !deleted ? `<span class="res">${esc(resBadge(t.res))}</span>` : ''}
-  </div>`;
+  return {
+    size: t.total ? bytes(t.total) : (t.done ? bytes(t.done) : '—'),
+    status: statusText(t),
+    speed: moving ? speed(t.speed || 0) : '',
+    eta: moving && !t.totalEstimated && t.total > (t.done || 0) && t.speed ? eta(t.total - t.done, t.speed) : '',
+    pct: done ? '100%' : (progress !== null ? totalPctLabel(progress) : ''),
+    width: (done ? 100 : (progress ?? 0)).toFixed(2) + '%',
+    now: done ? '100' : (progress !== null ? progress.toFixed(1) : ''),
+  };
+}
 
-  let primaryAction = canResume ? 'resume' : 'pause';
-  let primaryContent = (canResume ? ICON.play : ICON.pause) + actionLabel;
-  if (deleted) {
-    primaryAction = 'redownload';
-    primaryContent = ICON.download + '重新下载';
-  } else if (done) {
-    primaryAction = 'play';
-    primaryContent = ['video', 'audio'].includes(t.kind) ? ICON.play + '播放' : ICON.folder + '打开';
+function laneParts(t) {
+  if (t.status === 'done' || t.status === 'file-deleted') return [];
+  const rows = (taskProgressGroups(t)[0] || {}).rows || [];
+  if (rows.length < 2) return [];
+  return rows.map(sg => segmentProgress(sg, t));
+}
+
+function laneHTML(parts) {
+  if (parts.length < 2) return '';
+  return `<div class="lane" aria-hidden="true" title="各连接的进度">${parts.map(p => {
+    const w = (p.status === 'ok' ? 100 : p.width).toFixed(1);
+    return `<span class="${p.status}"><i style="width:${w}%"></i></span>`;
+  }).join('')}</div>`;
+}
+
+function paintLane(node, t) {
+  const parts = laneParts(t);
+  const host = node.querySelector('.c-prog');
+  if (!host) return;
+  let lane = host.querySelector('.lane');
+  if (parts.length < 2) {
+    if (lane) lane.remove();
+    return;
   }
-  const groups = showsProgress ? taskProgressGroups(t) : [];
+  if (!lane || lane.children.length !== parts.length) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = laneHTML(parts);
+    const next = wrap.firstElementChild;
+    if (lane) lane.replaceWith(next);
+    else host.appendChild(next);
+    return;
+  }
+  parts.forEach((p, i) => {
+    const span = lane.children[i];
+    if (span.className !== p.status) span.className = p.status;
+    const w = (p.status === 'ok' ? 100 : p.width).toFixed(1) + '%';
+    const fill = span.firstElementChild;
+    if (fill && fill.style.width !== w) fill.style.width = w;
+  });
+}
 
+function taskHTML(t) {
+  const type = t.status === 'file-deleted' ? 'deleted' : tileOf(t);
+  const m = rowMetrics(t);
   return `
-  <article class="task" data-id="${t.id}" data-status="${t.status}">
-    <div class="tk-top${showsProgress ? ' tk-top-progress' : ''}">
-      ${showsProgress ? mainProgressHTML(t, groups[0]?.summary || '') : ''}
-      ${thumb}
-      <div class="tk-head">
-        <h3 class="tk-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</h3>
-        <div class="tk-sub">${pillsHTML(t)}<span class="tk-details">${taskDetails(t)}</span></div>
-        <div class="tk-meta">${metaHTML(t)}</div>
-      </div>
-      <div class="tk-acts">
-        <button class="tk-btn primary" data-act="${primaryAction}" data-id="${t.id}">${primaryContent}</button>
-        <div class="tk-act-group">
-          <button class="icon-btn lg" data-act="folder" data-id="${t.id}" aria-label="打开下载目录" data-tip="打开目录">${ICON.folder}</button>
-          <button class="icon-btn lg" data-act="copy" data-id="${t.id}" aria-label="复制下载链接" data-tip="复制链接">${ICON.link}</button>
-        </div>
-        <button class="icon-btn lg danger" data-act="remove" data-id="${t.id}" aria-label="移到回收站" data-tip="移到回收站">${ICON.trash}</button>
-      </div>
+  <article class="task${state.selectedId === t.id ? ' sel' : ''}" data-id="${t.id}" data-status="${t.status}">
+    <div class="c-name">
+      <span class="row-ico">${ICON[type] || ICON.doc}</span>
+      <span class="row-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</span>
     </div>
-    ${showsProgress ? fragmentProgressHTML(t, groups) : ''}
+    <div class="c-size">${m.size}</div>
+    <div class="c-status" title="${esc(t.error || '')}">${m.status}</div>
+    <div class="c-prog">
+      <div class="prog-main">
+        <div class="row-bar" role="progressbar" aria-label="下载进度"${m.now ? ` aria-valuenow="${m.now}"` : ''}><i style="width:${m.width}"></i><span class="row-pct">${m.pct}</span></div>
+      </div>
+      ${laneHTML(laneParts(t))}
+    </div>
+    <div class="c-speed">${m.speed}</div>
+    <div class="c-eta">${m.eta}</div>
   </article>`;
 }
 
@@ -350,70 +393,34 @@ function patchTaskNode(node, t) {
     return next;
   }
 
-  const metaEl = node.querySelector('.tk-meta');
-  const meta = metaHTML(t);
-  if (metaEl && metaEl.innerHTML !== meta) metaEl.innerHTML = meta;
-
-  const p = pct(t);
-  const numEl = node.querySelector('.cab-num');
-  const numTxt = downloadedLabel(t);
-  if (numEl && numEl.innerHTML !== numTxt) numEl.innerHTML = numTxt;
-
-  const pctEl = node.querySelector('.cab-pct');
-  const pctTxt = p !== null ? totalPctLabel(p) : '已下载';
-  if (pctEl && pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
-
-  const bar = node.querySelector('.cab-bar');
-  if (bar && p !== null) bar.setAttribute('aria-valuenow', p.toFixed(1));
-  else if (bar) bar.removeAttribute('aria-valuenow');
-  const fill = bar?.firstElementChild;
-  if (fill) {
-    const w = (p ?? 0).toFixed(2) + '%';
-    if (fill.style.width !== w) fill.style.width = w;
-    fill.style.setProperty('--hue', (p ?? 0) * 1.42);
+  const m = rowMetrics(t);
+  const put = (sel, text) => {
+    const el = node.querySelector(sel);
+    if (el && el.textContent !== text) el.textContent = text;
+  };
+  put('.c-size', m.size);
+  put('.c-speed', m.speed);
+  put('.c-eta', m.eta);
+  put('.row-pct', m.pct);
+  const bar = node.querySelector('.row-bar');
+  const progress = pct(t);
+  if (bar) {
+    if (t.status === 'done') bar.setAttribute('aria-valuenow', '100');
+    else if (progress !== null) bar.setAttribute('aria-valuenow', progress.toFixed(1));
+    else bar.removeAttribute('aria-valuenow');
   }
-
-  const status = node.querySelector('.cab-state');
-  if (status) status.textContent = progressStatus(t);
-  const parts = node.querySelector('.cab-parts');
-  if (parts) {
-    const groups = taskProgressGroups(t);
-    const count = node.querySelector('.cab-complete');
-    const summary = groups[0]?.summary || '';
-    if (count.textContent !== summary) count.textContent = summary;
-    const layout = fragmentLayout(groups);
-    if (parts.dataset.layout !== layout) {
-      parts.dataset.layout = layout;
-      parts.classList.toggle('hidden', !groups.length);
-      parts.innerHTML = segmentGroupsHTML(groups, t);
-    } else {
-      const groupsInNode = parts.querySelectorAll('.cab-group');
-      groups.forEach((group, index) => {
-        const groupNode = groupsInNode[index];
-        const detail = groupNode.querySelector('.cab-group-label span');
-        if (detail && detail.textContent !== group.detail) detail.textContent = group.detail;
-        groupNode.querySelectorAll('.cell').forEach((cell, slot) => {
-          const segment = group.rows[slot];
-          if (cell.dataset.fragment !== String(segment?.idx ?? '')) {
-            cell.outerHTML = segmentCellHTML(segment, slot, t);
-            return;
-          }
-          const next = segmentProgress(segment, t);
-          const className = `cell ${next.status}${next.moving ? ' flow' : ''}`;
-          if (cell.className !== className) cell.className = className;
-          cell.style.setProperty('--left', next.width.toFixed(2) + '%');
-          cell.style.setProperty('--hue', next.width * 1.42);
-          cell.toggleAttribute('data-unknown', !!segment && !segment.total && next.status !== 'ok');
-          cell.title = next.tip;
-          if (cell.lastElementChild.textContent !== next.label) cell.lastElementChild.textContent = next.label;
-        });
-      });
-    }
-  }
+  const fill = bar?.querySelector('i');
+  if (fill && fill.style.width !== m.width) fill.style.width = m.width;
+  paintLane(node, t);
+  node.classList.toggle('sel', state.selectedId === t.id);
   return node;
 }
 
 function liveTasks() { return state.tasks.filter(t => t.status !== 'removed'); }
+function selectedTask() {
+  if (!state.selectedId) return null;
+  return state.tasks.find(t => t.id === state.selectedId && t.status !== 'removed') || null;
+}
 
 function filteredTasks() {
   let list = liveTasks();
@@ -439,20 +446,14 @@ function renderCounts() {
   let trash = 0;
   for (const t of state.tasks) if (t.status === 'removed') trash++;
   setText('cntAll', live.length);
+  setText('cntDown', down);
   setText('cntDone', done);
   setText('cntSniff', state.sniff.length);
   setText('cntTrash', trash);
-  setText('tabSniff', state.sniff.length);
   setText('cntVideo', video);
   setText('cntAudio', audio);
   setText('cntDoc', doc);
-  setText('qtAll', live.length);
-  setText('qtDown', down);
-  setText('qtDone', done);
-
-  document.querySelectorAll('#qTabs .qtab').forEach(el => {
-    el.classList.toggle('active', el.dataset.qview === (state.view === 'all' ? 'all' : state.view));
-  });
+  setText('statTasks', live.length + ' 个任务');
   document.querySelectorAll('#kindList .kind-item').forEach(el => {
     el.classList.toggle('on', state.kinds.has(el.dataset.kind));
   });
@@ -479,8 +480,19 @@ function syncActions(live) {
     const dt = tip || b.getAttribute('data-tip') || '';
     if (b.getAttribute('data-tip') !== dt) b.setAttribute('data-tip', dt);
   };
-  setDis('btnResumeAll', !canStart, canStart ? '继续所有暂停的任务' : '暂时没有可继续的任务');
+  const sel = selectedTask();
+  const selResume = !!(sel && (sel.status === 'paused' || sel.status === 'error' || sel.status === 'file-deleted'));
+  setDis('btnResumeAll', !(canStart || selResume), selResume ? (sel.status === 'file-deleted' ? '重新下载选中的任务' : '继续选中的任务') : (canStart ? '继续所有暂停的任务' : '暂时没有可继续的任务'));
+  setDis('btnPauseSel', !(sel && sel.status === 'active'), sel && sel.status === 'active' ? '暂停选中的任务' : '先选中一个正在下载的任务');
   setDis('btnPauseAll', !canPause, canPause ? '暂停所有进行中的任务' : '没有正在下载的任务');
+  setDis('btnDelete', !sel, sel ? '把选中的任务移到回收站' : '先选中一个任务');
+  setDis('btnOpen', !(sel && sel.status === 'done'), sel && sel.status === 'done' ? '打开选中的文件' : '先选中一个已完成的任务');
+  const folderBtn = document.getElementById('btnOpenFolder');
+  if (folderBtn) {
+    const tip = sel ? '打开任务所在文件夹' : '打开下载目录';
+    if (folderBtn.title !== tip) folderBtn.title = tip;
+    if (folderBtn.getAttribute('data-tip') !== tip) folderBtn.setAttribute('data-tip', tip);
+  }
   setDis('btnClearDone', !canClear, canClear ? '清空已完成记录' : '还没有已完成的记录');
   const pb = document.getElementById('btnParse');
   if (pb && !parsing) {
@@ -494,6 +506,7 @@ function renderTasks() {
   const list = document.getElementById('taskList');
   const empty = document.getElementById('emptyState');
   const items = filteredTasks();
+  if (state.selectedId && !items.some(t => t.id === state.selectedId)) state.selectedId = null;
   const filtering = state.view !== 'all' || state.kinds.size || state.query;
   if (!items.length) {
     list.innerHTML = '';
@@ -503,12 +516,10 @@ function renderTasks() {
     const noneLive = liveTasks().length === 0;
     const archived = state.view === 'done';
     empty.querySelector('.empty-title').textContent = noneLive
-      ? (archived ? '归档里还没有任务' : '还没有任务')
+      ? (archived ? '归档里还没有任务' : '还没有下载任务。点击「添加 URL」或使用浏览器嗅探。')
       : (state.query ? '没有匹配的任务' : '这个视图里没有任务');
     empty.querySelector('.empty-sub').textContent = noneLive
-      ? (archived
-        ? '任务下载完成后会自动归到这里，方便回头找文件'
-        : '粘贴链接后回车，或点「解析」开始；下载中可以随时暂停')
+      ? (archived ? '任务下载完成后会归到这里。' : '')
       : '换个筛选条件，或清空筛选看全部任务';
   } else {
     empty.classList.remove('show');
@@ -572,18 +583,46 @@ function qCardHTML(q, i) {
   </button>`;
 }
 
+function setAddReady(ok) {
+  ['btnStart', 'btnQueue'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !ok;
+  });
+}
+
+function renderAddDir() {
+  const el = document.getElementById('addDir');
+  if (!el) return;
+  const dir = state.taskDir || (state.settings && state.settings.dir) || (state.stats && state.stats.dir) || '';
+  const text = dir ? shortPath(dir) : '默认下载目录';
+  if (el.textContent !== text) el.textContent = text;
+  if (el.title !== dir) el.title = dir;
+}
+
 function renderAnalysis() {
   const a = state.analysis;
   const panel = document.getElementById('analysis');
-  if (!a) { panel.classList.add('hidden'); return; }
+  const note = document.getElementById('anNote');
+  if (!a) {
+    panel.classList.add('hidden');
+    note.textContent = '';
+    note.classList.add('hidden');
+    setAddReady(false);
+    return;
+  }
+  if (!a.ok) {
+    panel.classList.add('hidden');
+    note.textContent = a.error || '识别失败';
+    note.classList.remove('hidden');
+    setAddReady(false);
+    return;
+  }
+  note.textContent = '';
+  note.classList.add('hidden');
   panel.classList.remove('hidden');
-  document.getElementById('anName').textContent = a.name ? ' ' + a.name : '';
-  document.getElementById('anNote').textContent = a.ok
-    ? (a.source === 'ytdlp' ? '选择清晰度和格式，再开始下载' : '下载原文件')
-    : (a.error || '解析失败');
-  document.getElementById('anOptions').classList.toggle('hidden', !a.ok);
-  document.getElementById('videoConnections').classList.toggle('hidden', !a.ok || a.source !== 'ytdlp');
-  if (!a.ok) return;
+  document.getElementById('anName').textContent = a.name || '未命名文件';
+  document.getElementById('videoConnections').classList.toggle('hidden', a.source !== 'ytdlp');
+  document.getElementById('anOptions').classList.remove('hidden');
 
   let cards = [];
   const qs = a.qualities || [];
@@ -612,8 +651,14 @@ function renderAnalysis() {
     }];
   }
   document.getElementById('qList').innerHTML = cards.map(qCardHTML).join('');
+  document.getElementById('qList').classList.toggle('hidden', cards.length < 2);
   state.cards = cards;
   if (state.sel >= cards.length) state.sel = 0;
+  const picked = cards[state.sel] || cards[0];
+  const meta = [picked && picked.ext, (picked && picked.sizeText) || (a.size ? bytes(a.size) : '')]
+    .filter(Boolean).join(' · ');
+  document.getElementById('anMeta').textContent = meta || (a.source === 'ytdlp' ? '选择清晰度' : '');
+  setAddReady(true);
 }
 
 function demoAnalyze(u) {
@@ -621,7 +666,17 @@ function demoAnalyze(u) {
   const name = clean.split('/').pop() || 'download.bin';
   const ext = (name.includes('.') ? name.split('.').pop() : '').toUpperCase();
   const kind = /^(MP4|MKV|WEBM|MOV|M4V)$/.test(ext) ? 'video' : (/^(MP3|M4A|FLAC|WAV)$/.test(ext) ? 'audio' : 'doc');
-  return { ok: true, name, size: 0, fmt: ext || 'URL', kind, height: null, source: 'http', qualities: [], error: null };
+  if (/youtu\.?be|bilibili\.com/i.test(u)) {
+    return {
+      ok: true, name: '示例视频', size: 0, fmt: 'MP4', kind: 'video', source: 'ytdlp', directDownload: false,
+      qualities: [
+        { id: '1080', height: 1080, label: '1080P · MP4', size: 860000000 },
+        { id: '720', height: 720, label: '720P · MP4', size: 420000000 },
+      ],
+      error: null,
+    };
+  }
+  return { ok: true, name, size: 180000000, fmt: ext || 'URL', kind, height: null, source: 'http', qualities: [], error: null };
 }
 
 /* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起 / 浏览器扩展）统一在这里落地 */
@@ -663,7 +718,7 @@ async function analyze(autoStart = true) {
   if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
   const btn = document.getElementById('btnParse');
   parsing = true;
-  btn.disabled = true; btn.textContent = '解析中…';
+  btn.disabled = true; btn.textContent = '识别中…';
   clearAnalysis();
   try {
     const a = TAURI ? await inv('analyze_url', { url: u }) : demoAnalyze(u);
@@ -676,13 +731,13 @@ async function analyze(autoStart = true) {
     if (TAURI && autoStart === true && a?.ok && a.directDownload) {
       await startDownload();
     } else if (a?.source === 'ytdlp') {
-      document.getElementById('anHeading').focus();
+      (document.querySelector('#qList .q-card') || document.getElementById('btnStart')).focus();
     }
   } catch (e) {
     toast('解析失败：' + (e.message || e));
   } finally {
     parsing = false;
-    btn.innerHTML = `<svg viewBox="0 0 24 24" class="ico"><path d="M13.2 3 5.6 13.6h5.6L10 21l7.6-10.6h-5.6z"/></svg>解析`;
+    btn.textContent = '识别';
     syncActions();
     // 解析期间用户又点了一次「下载」：把刚存下的那条链接接着处理
     if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
@@ -690,26 +745,27 @@ async function analyze(autoStart = true) {
 }
 
 function focusUrl() {
+  openModal('addModal');
+  renderAddDir();
   const input = document.getElementById('urlInput');
   input.focus();
   input.select();
-  document.getElementById('body').scrollTo({ top: 0, behavior: 'smooth' });
   const row = document.getElementById('urlRow');
   row.classList.remove('pulse');
   void row.offsetWidth;
   row.classList.add('pulse');
 }
 
-async function startDownload() {
+async function startDownload(start = true) {
+  const willStart = start !== false;
   const u = state.analysisUrl;
   const a = state.analysis;
   if (adding || !a?.ok || !u || document.getElementById('urlInput').value.trim() !== u) return;
   const card = state.cards?.[state.sel];
   const sel = card?.id || null;
   const connectionLimit = a.source === 'ytdlp' ? Number(document.getElementById('videoConnectionLimit').value) || null : null;
-  const button = document.getElementById('btnStart');
   adding = true;
-  button.disabled = true;
+  setAddReady(false);
   try {
     // 去重必须对着后端最新队列判断：本地 state 有轮询延迟，
     // 之前就是拿着过期快照放行，结果 toast 说"已在队列"、后端又加了一条
@@ -730,21 +786,26 @@ async function startDownload() {
     const kind = /^(MP3|M4A|FLAC|WAV|OPUS|AAC)$/.test(pickExt) ? 'audio' : (a.kind || null);
     // 把解析到的标题/类型/体积一并交给后端，任务卡才不会显示成 URL 尾巴和 0 B
     await inv('add_task', {
-      url: u, dir: null, sel, connectionLimit,
+      url: u, dir: state.taskDir || null, sel, connectionLimit,
       name: sel && a.name && pickExt ? a.name.replace(/\.[^.]+$/, '.' + pickExt.toLowerCase()) : (a.name || null),
       kind,
       fmt: pickExt || null,
       total: (card && card.size) || 0,
       res: (card && card.head) || null,
+      start: willStart,
     });
-    toast('已加入下载队列');
+    toast(willStart ? '已开始下载' : '已加入队列，先暂停着');
+    document.getElementById('urlInput').value = '';
+    state.taskDir = null;
+    renderAddDir();
     if (state.analysisUrl === u) clearAnalysis();
+    document.getElementById('addModal').classList.add('hidden');
     refresh();
   } catch (e) {
     toast('添加失败：' + (e.message || e));
+    setAddReady(!!(state.analysis && state.analysis.ok));
   } finally {
     adding = false;
-    button.disabled = false;
     if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
   }
 }
@@ -753,7 +814,6 @@ async function startDownload() {
 function renderStats() {
   const s = state.stats || {};
   setText('statDown', speed(s.downloadSpeed || 0));
-  document.getElementById('speedStatus').classList.toggle('hidden', !(s.downloadSpeed > 0));
   const diskEl = document.getElementById('statDisk');
   if (diskEl) {
     const dir = s.dir || '--';
@@ -779,6 +839,7 @@ function renderStats() {
     if (ys.className !== cls) ys.className = cls;
   }
   if (s.dir) setText('setDir', shortPath(s.dir));
+  renderAddDir();
 }
 
 function emptyBlock(kind) {
@@ -793,7 +854,7 @@ function emptyBlock(kind) {
   return `<div class="mini-empty">
     <span class="me-ico"><svg viewBox="0 0 24 24"><path d="M4.6 7.4h14.8"/><path d="M9.4 7.4V5.6h5.2v1.8"/><path d="M6.8 7.4l.9 11.8h8.6l.9-11.8"/></svg></span>
     <b>回收站是空的</b>
-    <p>在任务卡上点「✕ 移除」的任务会先放到这里，随时可以恢复；彻底删除后就不能找回了。</p>
+    <p>选中任务后点工具栏的「删除」，会先放到这里，随时可以恢复；彻底删除后就不能找回了。</p>
   </div>`;
 }
 
@@ -1078,14 +1139,10 @@ async function saveSettings(patch) {
 
 /* ---------------- 页面与弹窗 ---------------- */
 function syncTabs() {
-  document.getElementById('btnSniff').setAttribute('aria-pressed', String(state.page === 'sniff'));
   document.querySelectorAll('#sideNav .side-item').forEach(el => {
     let active = false;
-    if (el.dataset.page === 'sniff') active = state.page === 'sniff';
-    else if (el.dataset.page === 'trash') active = state.page === 'trash';
-    else if (state.page === 'queue') {
-      active = el.dataset.view === 'done' ? state.view === 'done' : state.view !== 'done';
-    }
+    if (el.dataset.page) active = state.page === el.dataset.page;
+    else if (state.page === 'queue') active = el.dataset.view === state.view;
     el.classList.toggle('active', active);
   });
 }
@@ -1290,7 +1347,8 @@ function bindEvents() {
   settingsBtns.forEach(id => { const el = document.getElementById(id); if (el) el.addEventListener('click', () => openModal('setModal')); });
 
   // 队列视图切换（全部 / 下载中 / 已完成）
-  document.getElementById('qTabs').addEventListener('click', e => {
+  const qTabs = document.getElementById('qTabs');
+  if (qTabs) qTabs.addEventListener('click', e => {
     const b = e.target.closest('.qtab');
     if (!b) return;
     state.view = b.dataset.qview;
@@ -1333,20 +1391,9 @@ function bindEvents() {
   const kbdHint = document.querySelector('.kbd');
   if (kbdHint && !/Mac|iPhone|iPad/.test(navigator.platform || '')) kbdHint.textContent = 'Ctrl K';
 
-  // 侧栏
-  const toolsMenu = document.getElementById('topTools');
-  document.getElementById('btnSniff').addEventListener('click', () => {
-    toolsMenu.open = false;
+  const sniffBtn = document.getElementById('btnSniff');
+  if (sniffBtn) sniffBtn.addEventListener('click', () => {
     setPage(state.page === 'sniff' ? 'queue' : 'sniff');
-  });
-  toolsMenu.addEventListener('click', event => {
-    if (event.target.closest('button')) toolsMenu.open = false;
-  });
-  document.addEventListener('pointerdown', event => {
-    if (!toolsMenu.contains(event.target)) toolsMenu.open = false;
-  });
-  toolsMenu.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { toolsMenu.open = false; toolsMenu.querySelector('summary').focus(); }
   });
   document.getElementById('sideNav').addEventListener('click', e => {
     const b = e.target.closest('.side-item');
@@ -1361,6 +1408,7 @@ function bindEvents() {
     if (!b) return;
     const k = b.dataset.kind;
     if (state.kinds.has(k)) state.kinds.delete(k); else state.kinds.add(k);
+    if (state.page !== 'queue') setPage('queue');
     renderTasks(); renderCounts();
   });
   document.getElementById('btnClearFilter').addEventListener('click', () => {
@@ -1370,14 +1418,19 @@ function bindEvents() {
   });
 
   // 输入与解析
-  document.getElementById('btnParse').addEventListener('click', () => analyze());
+  document.getElementById('btnParse').addEventListener('click', () => analyze(false));
   const urlInput = document.getElementById('urlInput');
   urlInput.addEventListener('input', () => {
     if (state.analysisUrl && state.analysisUrl !== urlInput.value.trim()) clearAnalysis();
     syncActions();
   });
   urlInput.addEventListener('paste', () => setTimeout(syncActions, 0));
-  document.getElementById('urlInput').addEventListener('keydown', e => { if (e.key === 'Enter') analyze(); });
+  document.getElementById('urlInput').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const u = urlInput.value.trim();
+    if (state.analysis?.ok && state.analysisUrl === u) startDownload(true);
+    else analyze(false);
+  });
   document.getElementById('btnPaste').addEventListener('click', async () => {
     try {
       const t = await inv('clipboard_text');
@@ -1392,12 +1445,9 @@ function bindEvents() {
   for (let connections = 2; connections <= 16; connections += 1) {
     connectionLimit.add(new Option(connections + ' 路', String(connections)));
   }
-  document.getElementById('btnStart').addEventListener('click', startDownload);
-  document.getElementById('btnCloseAnalysis').addEventListener('click', () => {
-    clearAnalysis();
-    document.getElementById('urlInput').focus();
-    showNextExternal();
-  });
+  document.getElementById('btnStart').addEventListener('click', () => startDownload(true));
+  document.getElementById('btnQueue').addEventListener('click', () => startDownload(false));
+  document.getElementById('btnAddDir').addEventListener('click', () => openDirModal('task'));
   document.getElementById('qList').addEventListener('click', e => {
     const b = e.target.closest('[data-q]');
     if (!b) return;
@@ -1407,24 +1457,57 @@ function bindEvents() {
   });
 
   // 队列操作
-  document.getElementById('taskList').addEventListener('click', async e => {
-    const btn = e.target.closest('[data-act]');
-    if (!btn) return;
-    const { act, id } = btn.dataset;
-    const t = state.tasks.find(x => x.id === id);
+  const taskList = document.getElementById('taskList');
+  taskList.addEventListener('click', e => {
+    const row = e.target.closest('.task');
+    if (!row) return;
+    state.selectedId = row.dataset.id;
+    taskList.querySelectorAll('.task').forEach(n => n.classList.toggle('sel', n.dataset.id === state.selectedId));
+    syncActions();
+  });
+  taskList.addEventListener('dblclick', async e => {
+    const row = e.target.closest('.task');
+    if (!row) return;
+    const t = state.tasks.find(x => x.id === row.dataset.id);
+    if (!t || t.status !== 'done') return;
+    try { await inv('open_task_file', { id: t.id }); }
+    catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnPauseSel').addEventListener('click', async () => {
+    const t = selectedTask();
+    if (!t || t.status !== 'active') return;
+    try { await inv('pause_task', { id: t.id }); refresh(); }
+    catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnPauseAll').addEventListener('click', () => inv('pause_all').then(refresh).catch(() => { }));
+  document.getElementById('btnResumeAll').addEventListener('click', async () => {
+    const t = selectedTask();
     try {
-      if (act === 'play') await inv('open_task_file', { id });
-      else if (act === 'redownload') await inv('redownload_task', { id });
-      else if (act === 'folder') await inv('open_task_dir', { id });
-      else if (act === 'copy') { if (t) { await inv('write_clipboard', { text: t.url }); toast('链接已复制'); } }
-      else if (act === 'pause') await inv('pause_task', { id });
-      else if (act === 'resume') await inv('resume_task', { id });
-      else if (act === 'remove') await inv('remove_task', { id });
+      if (t && t.status === 'file-deleted') await inv('redownload_task', { id: t.id });
+      else if (t && (t.status === 'paused' || t.status === 'error')) await inv('resume_task', { id: t.id });
+      else await inv('resume_all');
       refresh();
     } catch (er) { toast(String(er.message || er)); }
   });
-  document.getElementById('btnPauseAll').addEventListener('click', () => inv('pause_all').then(refresh).catch(() => { }));
-  document.getElementById('btnResumeAll').addEventListener('click', () => inv('resume_all').then(refresh).catch(() => { }));
+  document.getElementById('btnDelete').addEventListener('click', async () => {
+    const t = selectedTask();
+    if (!t) return;
+    try { await inv('remove_task', { id: t.id }); refresh(); }
+    catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnOpen').addEventListener('click', async () => {
+    const t = selectedTask();
+    if (!t || t.status !== 'done') return;
+    try { await inv('open_task_file', { id: t.id }); }
+    catch (er) { toast(String(er.message || er)); }
+  });
+  document.getElementById('btnOpenFolder').addEventListener('click', async () => {
+    const t = selectedTask();
+    try {
+      if (t) await inv('open_task_dir', { id: t.id });
+      else await inv('open_download_dir');
+    } catch (er) { toast(String(er.message || er)); }
+  });
   document.getElementById('btnClearDone').addEventListener('click', () => inv('clear_completed').then(refresh).catch(() => { }));
 
   // 剪贴板历史
@@ -1470,7 +1553,9 @@ function bindEvents() {
   });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
-    closeAllModals();
+    const open = [...document.querySelectorAll('.modal')].filter(m => !m.classList.contains('hidden'));
+    if (open.length) open[open.length - 1].classList.add('hidden');
+    else closeAllModals();
   });
 
   // 设置
@@ -1501,7 +1586,8 @@ function bindEvents() {
   document.getElementById('btnCheckUpd').addEventListener('click', () => checkUpdate(true));
   const REPO = 'https://github.com/logicloop86/FastSave';
   document.getElementById('btnRepo').addEventListener('click', () => inv('open_url', { url: REPO }).catch(() => { }));
-  document.getElementById('topRepo').addEventListener('click', event => {
+  const topRepo = document.getElementById('topRepo');
+  if (topRepo) topRepo.addEventListener('click', event => {
     if (!TAURI) return;
     event.preventDefault();
     inv('open_url', { url: event.currentTarget.href }).catch(() => toast('无法打开 GitHub'));
@@ -1625,6 +1711,12 @@ function bindEvents() {
   document.getElementById('btnDirPick').addEventListener('click', async () => {
     const d = state.dirBrowse;
     if (!d) return;
+    if (state.dirTarget === 'task') {
+      state.taskDir = d.path;
+      document.getElementById('dirModal').classList.add('hidden');
+      renderAddDir();
+      return;
+    }
     await saveSettings({ dir: d.path });
     closeAllModals();
     toast('下载目录已切换到 ' + shortPath(d.path));
@@ -1749,9 +1841,16 @@ async function loadDir(p) {
   } catch (e) { toast('无法读取该目录'); }
 }
 
-async function openDirModal() {
+async function openDirModal(purpose) {
+  state.dirTarget = purpose === 'task' ? 'task' : 'settings';
+  const pick = document.getElementById('btnDirPick');
+  const title = document.querySelector('#dirModal h3');
+  if (pick) pick.textContent = state.dirTarget === 'task' ? '用在这次下载' : '选择此目录';
+  if (title) title.textContent = state.dirTarget === 'task' ? '这次保存到' : '选择下载目录';
   openModal('dirModal');
-  const start = (state.settings && state.settings.dir) || (state.stats && state.stats.dir) || null;
+  const start = state.dirTarget === 'task'
+    ? (state.taskDir || (state.settings && state.settings.dir) || (state.stats && state.stats.dir) || null)
+    : ((state.settings && state.settings.dir) || (state.stats && state.stats.dir) || null);
   await loadDir(start);
 }
 

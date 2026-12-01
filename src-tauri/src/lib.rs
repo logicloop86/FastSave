@@ -2005,9 +2005,10 @@ async fn add_task(
     total: Option<u64>,
     res: Option<String>,
     connection_limit: Option<u32>,
+    start: Option<bool>,
 ) -> Result<String, String> {
     let meta = TaskMeta { name, kind, fmt, total, res, connection_limit };
-    add_task_impl(&state, &url, dir, sel, meta, true).await
+    add_task_impl(&state, &url, dir, sel, meta, start.unwrap_or(true)).await
 }
 
 fn task_output_path(task: &Task) -> PathBuf {
