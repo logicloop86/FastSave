@@ -60,9 +60,25 @@ pub struct Task {
     pub thumb: Option<String>,
     #[serde(default)]
     pub segments: Vec<Segment>,
-    /// 这条任务用的并发连接数（分片数通常比它多，多出来的片排队由空闲连接领走）
+    /// 直链分段数，或网页视频已观察到的分片并发上限。
     #[serde(default)]
     pub threads: u32,
+    #[serde(default, skip_deserializing)]
+    web_segments: Vec<WebTrackProgress>,
+    #[serde(default)]
+    total_estimated: bool,
+    #[serde(default)]
+    current_media_file: Option<PathBuf>,
+    #[serde(default)]
+    output_file: Option<PathBuf>,
+    #[serde(default)]
+    connection_limit: Option<u32>,
+    /// 带明确画质的下载使用独立文件名，避免与同一视频的其他画质共用断点。
+    #[serde(default)]
+    label_video_output: bool,
+    /// YouTube 原生分片和整轨下载使用不同的断点格式，任务创建后保持一致。
+    #[serde(default)]
+    youtube_fragments: bool,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -177,7 +193,7 @@ pub struct Engine {
     /// 上次把进度落盘的时间（断点续传：掉电/崩溃后最多丢几秒进度）
     pub last_save: Mutex<Option<Instant>>,
     /// 由第二个实例 / magnet 协议转发过来的链接，等前端取走
-    pub pending_url: Mutex<Option<String>>,
+    pending_links: Mutex<Vec<IncomingLink>>,
     /// 手动拖窗的原点（窗口左上角的物理坐标），按下时记一次
     pub drag_origin: Mutex<Option<(i32, i32)>>,
 }
@@ -275,18 +291,47 @@ fn kind_of_ext(ext: &str) -> (&'static str, String) {
     (kind, if ext.is_empty() { "URL".into() } else { ext.to_uppercase() })
 }
 
+/// 取 URL 的 host（去掉协议、用户信息、端口和路径）。站点判断只认 host：
+/// 拿整条 URL 做 contains 会被查询串里的 "youtube.com" 骗到。
+fn host_of(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|domain|
+        host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
+}
+
 fn is_media_site(url: &str) -> bool {
     let hosts = [
-        "youtube.com", "youtu.be", "bilibili.com", "b23.tv", "douyin.com", "iesdouyin.com",
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "bilibili.com", "b23.tv", "douyin.com", "iesdouyin.com",
         "vimeo.com", "twitter.com", "x.com", "instagram.com", "facebook.com", "tiktok.com",
         "twitch.tv", "dailymotion.com", "weibo.com", "ixigua.com", "kuaishou.com",
     ];
-    hosts.iter().any(|h| url.contains(h))
+    let host = host_of(url);
+    hosts.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
 fn wants_ytdlp(url: &str) -> bool {
     let ext = ext_of(url);
-    matches!(ext.as_str(), "m3u8" | "mpd") || is_media_site(url)
+    // 清单文件：必须交给 yt-dlp 拉分片、合并音画
+    if matches!(ext.as_str(), "m3u8" | "mpd") {
+        return true;
+    }
+    // 直接指向媒体文件：走 fast/aria 通道，能按 Range 拆多线程；
+    // 同时避免 youtube.com 上的 success.mp3 这类提示音被当成「视频站页面」去解析。
+    if matches!(
+        ext.as_str(),
+        "mp4" | "webm" | "m4v" | "mkv" | "mov" | "flv" | "avi" | "wmv" | "ts" | "m4s"
+            | "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav" | "ogg"
+    ) {
+        return false;
+    }
+    is_media_site(url)
 }
 
 fn is_direct_file(url: &str) -> bool {
@@ -298,11 +343,6 @@ fn is_direct_file(url: &str) -> bool {
             | "ppt" | "pptx" | "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "m4a"
             | "wav" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "gguf" | "bin" | "torrent"
     )
-}
-
-fn remember_paused(engine: &Engine, id: &str) -> Option<(String, String)> {
-    let tasks = engine.tasks.lock().unwrap();
-    tasks.iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.dir.clone()))
 }
 
 /* ============================ aria2 JSON-RPC ============================ */
@@ -364,6 +404,7 @@ struct Probe {
     len: u64,
     ranges: bool,
     name: Option<String>,
+    content_type: Option<String>,
 }
 
 async fn probe(url: &str) -> Option<Probe> {
@@ -372,8 +413,10 @@ async fn probe(url: &str) -> Option<Probe> {
         .danger_accept_invalid_certs(true)
         .build()
         .ok()?;
-    let mut probe = Probe { len: 0, ranges: false, name: None };
+    let mut probe = Probe { len: 0, ranges: false, name: None, content_type: None };
+    let mut found = false;
     if let Ok(res) = client.head(url).send().await {
+        found = res.status().is_success();
         probe.len = res
             .headers()
             .get("content-length")
@@ -391,14 +434,35 @@ async fn probe(url: &str) -> Option<Probe> {
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             .and_then(disposition_name);
-        if res.status().is_success() && probe.len > 0 && probe.ranges {
+        if found {
+            probe.content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
+        }
+        if found && probe.len > 0 && probe.ranges {
             return Some(probe);
         }
     }
     // HEAD 不给长度时用 Range: bytes=0-0 探一次
-    let res = client.get(url).header("Range", "bytes=0-0").send().await.ok()?;
+    if !found {
+        probe = Probe { len: 0, ranges: false, name: None, content_type: None };
+    }
+    let Ok(res) = client.get(url).header("Range", "bytes=0-0").send().await else {
+        return found.then_some(probe);
+    };
+    if res.status().is_success() {
+        found = true;
+        if let Some(content_type) = res.headers().get("content-type").and_then(|v| v.to_str().ok()) {
+            probe.content_type = Some(content_type.to_string());
+        }
+        if let Some(name) = res.headers().get("content-disposition").and_then(|v| v.to_str().ok()).and_then(disposition_name) {
+            probe.name = Some(name);
+        }
+    }
+    probe.ranges = false;
     if res.status().as_u16() != 206 {
-        return None;
+        if res.status().as_u16() == 200 {
+            probe.len = res.content_length().unwrap_or(probe.len);
+        }
+        return found.then_some(probe);
     }
     let total = res
         .headers()
@@ -412,7 +476,7 @@ async fn probe(url: &str) -> Option<Probe> {
         probe.ranges = true;
         Some(probe)
     } else {
-        None
+        found.then_some(probe)
     }
 }
 
@@ -1070,280 +1134,467 @@ async fn wait_aria(engine: &Arc<Engine>) {
 
 /* ============================ yt-dlp ============================ */
 
-fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
-    let (url, dir) = match remember_paused(&engine, &task_id) {
-        Some(v) => v,
-        None => return,
-    };
-    let sel = {
-        let tasks = engine.tasks.lock().unwrap();
-        tasks.iter().find(|t| t.id == task_id).and_then(|t| t.sel.clone())
-    };
-    let exe = match engine.ytdlp_exe() {
-        Some(e) => e,
-        None => {
-            update_task(&engine, &task_id, |t| {
-                t.status = "error".into();
-                t.error = Some("未安装 yt-dlp，可在设置里安装".into());
-            });
-            return;
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct WebTrackProgress {
+    id: String,
+    audio: bool,
+    count: u32,
+    committed: u32,
+    completed: u32,
+    buffered: Vec<u32>,
+    rows: Vec<Segment>,
+}
+
+#[derive(Default)]
+struct VideoTrack {
+    downloaded: u64,
+    exact_size: Option<u64>,
+    estimate: u64,
+    fragment_bytes: Option<u64>,
+    fragments: WebTrackProgress,
+    buffered_fragments: std::collections::HashSet<u32>,
+    last_scan: Option<Instant>,
+}
+
+impl VideoTrack {
+    fn from_format(format: &Value) -> Self {
+        let size = |key| format.get(key).and_then(Value::as_u64).filter(|size| *size > 0);
+        let first_url = format.get("fragments.0.url").and_then(Value::as_str);
+        let fragment_bytes = if format.get("protocol").and_then(Value::as_str) == Some("http_dash_segments") {
+            first_url.and_then(|url| reqwest::Url::parse(url).ok()).and_then(|url| {
+                let host = url.host_str()?;
+                if host != "googlevideo.com" && !host.ends_with(".googlevideo.com") { return None; }
+                let (_, range) = url.query_pairs().find(|(key, _)| key == "range")?;
+                range.strip_prefix("0-")?.parse::<u64>().ok()?.checked_add(1)
+            })
+        } else {
+            None
+        };
+        Self {
+            exact_size: size("filesize"),
+            estimate: size("filesize_approx").unwrap_or(0),
+            fragment_bytes,
+            fragments: WebTrackProgress {
+                id: format.get("format_id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                audio: format.get("vcodec").and_then(Value::as_str) == Some("none"),
+                ..WebTrackProgress::default()
+            },
+            ..Self::default()
         }
+    }
+
+    fn total(&self) -> u64 {
+        self.exact_size.unwrap_or(self.estimate).max(self.downloaded)
+    }
+}
+
+struct VideoProgress<'a> {
+    track: &'a str,
+    downloaded: u64,
+    total: Option<u64>,
+    estimate: Option<u64>,
+    speed: u64,
+    fragment_count: u32,
+    temporary: Option<PathBuf>,
+    finished: bool,
+}
+
+fn ytdlp_progress(line: &str) -> Option<VideoProgress<'_>> {
+    let mut fields = line.strip_prefix("[FS]")?.splitn(8, '|');
+    let track = fields.next()?;
+    let number = |value: Option<&str>| value?.parse::<f64>().ok()
+        .filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64);
+    let downloaded = number(fields.next())?;
+    let total = number(fields.next()).filter(|n| *n > 0);
+    let estimate = number(fields.next()).filter(|n| *n > 0);
+    let speed = number(fields.next()).unwrap_or(0);
+    let fragment_count = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let finished = fields.next() == Some("finished");
+    let temporary = fields.next().and_then(|raw| serde_json::from_str::<String>(raw).ok())
+        .map(PathBuf::from).filter(|path| path.is_absolute());
+    Some(VideoProgress { track, downloaded, total, estimate, speed, fragment_count, temporary, finished })
+}
+
+fn committed_video_fragments(path: &Path) -> Option<u32> {
+    let leaf = path.file_name()?.to_str()?.strip_suffix(".part")?;
+    let checkpoint = fs::read(path.with_file_name(format!("{leaf}.ytdl"))).ok()?;
+    let state: Value = serde_json::from_slice(&checkpoint).ok()?;
+    u32::try_from(state.pointer("/downloader/current_fragment/index")?.as_u64()?).ok()
+}
+
+fn video_fragment_total(track: &VideoTrack, index: u32) -> u64 {
+    track.fragment_bytes.zip(track.exact_size)
+        .filter(|&(chunk, size)| size.div_ceil(chunk) == u64::from(track.fragments.count))
+        .map(|(chunk, size)| size.saturating_sub(chunk.saturating_mul(u64::from(index))).min(chunk))
+        .unwrap_or(0)
+}
+
+fn update_video_fragments(path: &Path, track: &mut VideoTrack) {
+    let Some((folder, leaf)) = path.parent().zip(path.file_name().and_then(|leaf| leaf.to_str())) else { return };
+    let count = track.fragments.count;
+    if count == 0 { return; }
+    let committed = committed_video_fragments(path)
+        .unwrap_or(track.fragments.committed).min(count).max(track.fragments.committed);
+    track.fragments.committed = committed;
+    track.buffered_fragments.retain(|index| *index >= committed);
+    let prefix = format!("{leaf}-Frag");
+    let mut observed: HashMap<u32, u64> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else { continue };
+            let incomplete = suffix.ends_with(".part");
+            let Some(index) = suffix.strip_suffix(".part").unwrap_or(suffix).parse::<u32>().ok()
+                .and_then(|number| number.checked_sub(1)) else { continue };
+            if index >= count || index < committed { continue; }
+            // Directory listings can cache the size of an open file on Windows.
+            let Ok(metadata) = fs::File::open(entry.path()).and_then(|file| file.metadata()) else { continue };
+            if !metadata.is_file() { continue; }
+            let bytes = metadata.len();
+            if incomplete {
+                observed.insert(index, bytes);
+            } else if bytes > 0 {
+                track.buffered_fragments.insert(index);
+            }
+        }
+    }
+    track.fragments.completed = (committed + track.buffered_fragments.len() as u32).min(count);
+    track.fragments.buffered = track.buffered_fragments.iter().copied().collect();
+    track.fragments.buffered.sort_unstable();
+
+    let mut indices: Vec<u32> = observed.keys().copied().chain(track.fragments.rows.iter().map(|part| part.idx))
+        .filter(|index| *index >= committed && !track.buffered_fragments.contains(index)).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    track.fragments.rows = indices.into_iter().map(|index| {
+        let previous = track.fragments.rows.iter().find(|part| part.idx == index);
+        let previous_bytes = previous.map(|part| part.done).unwrap_or(0);
+        let bytes = observed.get(&index).copied().unwrap_or(0);
+        let done = bytes.max(previous_bytes);
+        let expected = video_fragment_total(track, index);
+        let total = if expected >= done { expected } else { 0 };
+        let status = if observed.contains_key(&index) { "active" } else { "waiting" };
+        Segment { idx: index, done, total, status: status.into(), speed: bytes.saturating_sub(previous_bytes),
+            ..Segment::default() }
+    }).collect();
+}
+
+fn finish_video_fragments(track: &mut WebTrackProgress) {
+    track.committed = track.count;
+    track.completed = track.count;
+    track.buffered.clear();
+    track.rows.clear();
+}
+
+fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
+    let mut jobs = engine.ytdlp_pids.lock().unwrap();
+    if jobs.contains_key(&task_id) {
+        return;
+    }
+    let (url, dir, sel, fmt, youtube_fragments, connection_limit, label_video_output) = {
+        let tasks = engine.tasks.lock().unwrap();
+        let Some(task) = tasks.iter().find(|t| t.id == task_id && matches!(t.status.as_str(), "active" | "waiting")) else {
+            return;
+        };
+        (task.url.clone(), task.dir.clone(), task.sel.clone(), task.fmt.clone(),
+            task.youtube_fragments, task.connection_limit, task.label_video_output)
+    };
+    let Some(exe) = engine.ytdlp_exe() else {
+        update_task(&engine, &task_id, |t| {
+            t.status = "error".into();
+            t.error = Some("找不到 yt-dlp，无法下载网页视频".into());
+        });
+        return;
     };
 
+    let output = if label_video_output {
+        "%(title).170B [%(height)sp-%(format_id)s].%(ext)s"
+    } else {
+        "%(title)s.%(ext)s"
+    };
     let mut cmd = Command::new(exe);
     cmd.args([
-        "--newline",
-        "--no-color",
-        "--no-playlist",
-        "--no-simulate",
-        // 断点续传 + 连接失败自动重试
-        "--continue",
-        "--part",
-        "--retries",
-        "20",
-        "--fragment-retries",
-        "20",
-        "--retry-sleep",
-        "2",
-        "--socket-timeout",
-        "25",
+        "--newline", "--progress", "--progress-delta", "0.25", "--no-color",
+        "--encoding", "utf-8", "--no-playlist", "--no-simulate",
+        "--continue", "--part", "--retries", "2", "--fragment-retries", "2",
+        "--abort-on-unavailable-fragments",
+        "--retry-sleep", "2", "--socket-timeout", "15",
         "--progress-template",
-        "dl:[FS]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
-        "-o",
-        "%(title)s.%(ext)s",
-        "--paths",
-        &dir,
-        "--print",
-        "after_move:filepath",
+        "download:[FS]%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_count)s|%(progress.status)s|%(progress.tmpfilename)j",
+        "--progress-template", "postprocess:[FSPOST]%(progress.postprocessor)s",
+        "--print", "before_dl:[FSPLAN]%(requested_formats.:.{format_id,vcodec,protocol,filesize,filesize_approx,fragments.0.url})j",
+        "--print", "before_dl:[FSMETA]%(.{title,ext,format_id,vcodec,protocol,filesize,filesize_approx,fragments.0.url})j",
+        "--print", "after_move:[FSFILE]%(filepath)s",
+        "-o", output, "--paths", &dir,
     ])
     .stdout(Stdio::piped())
-    // stderr 不能丢：失败时只有 "yt-dlp 退出异常" 用户根本不知道为什么
     .stderr(Stdio::piped());
-    // 网页视频（HLS/DASH）的分片并发：yt-dlp 默认一片一片顺序拉，这就是"网页视频
-    // 只能单线程"的根源。按连接数并发拉片段，几秒的分片就能同时收到好几条。
-    let frag = conn_count(engine.settings.lock().unwrap().threads);
-    cmd.arg("--concurrent-fragments").arg(frag.to_string());
-    if let Some(f) = sel.as_deref() {
-        if !f.trim().is_empty() {
-            // 清晰度只选了视频轨，音频让 yt-dlp 自动配最好的，避免下出无声视频
-            cmd.arg("-f").arg(format!("{}+bestaudio/best", f));
-        }
+    let fragments = conn_count(connection_limit.unwrap_or_else(|| engine.settings.lock().unwrap().threads));
+    cmd.arg("--concurrent-fragments").arg(fragments.to_string());
+    if youtube_fragments {
+        cmd.args(["--extractor-args", "youtube:formats=dashy"]);
+    } else if is_youtube_host(&host_of(&url)) {
+        // 整轨格式（包括更新前已开始的任务）继续使用原来的 HTTP 断点格式。
+        cmd.args(["--http-chunk-size", "8M"]);
     }
-    cmd.arg(&url);
-    // yt-dlp 不认 HTTP(S)_PROXY 环境变量，系统开着代理时必须显式传 --proxy，
-    // 否则 YouTube 这类站点会卡在 0 字节不动
-    if let Some(p) = system_proxy() {
-        cmd.arg("--proxy").arg(p);
+    if let Some(id) = sel.as_deref().filter(|id| !id.trim().is_empty()) {
+        let format = if fmt.eq_ignore_ascii_case("mp4") {
+            format!("{id}[acodec!=none]/{id}+bestaudio[ext=m4a]/{id}+bestaudio")
+        } else {
+            format!("{id}[acodec!=none]/{id}+bestaudio")
+        };
+        cmd.arg("-f").arg(format);
     }
-    // YouTube 的签名/挑战要靠 JS 运行时解，yt-dlp 默认只认 deno。
-    // 找到哪个就显式指定哪个，否则 YouTube 全站直接失败
-    if let Some((kind, path)) = js_runtime() {
-        cmd.arg("--js-runtimes").arg(format!("{}:{}", kind, path.display()));
+    configure_ytdlp(&mut cmd);
+    if let Some(ffmpeg) = platform::tool_exe("ffmpeg") {
+        cmd.arg("--ffmpeg-location").arg(ffmpeg);
     }
+    cmd.arg("--").arg(&url);
 
-    platform::hide_console(&mut cmd);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match platform::hide_console(&mut cmd).spawn() {
+        Ok(child) => child,
+        Err(error) => {
             update_task(&engine, &task_id, |t| {
                 t.status = "error".into();
-                t.error = Some(format!("yt-dlp 启动失败: {e}"));
+                t.error = Some(format!("yt-dlp 启动失败：{error}"));
             });
             return;
         }
     };
-    engine.ytdlp_pids.lock().unwrap().insert(task_id.clone(), child.id());
+    let pid = child.id();
+    jobs.insert(task_id.clone(), pid);
     update_task(&engine, &task_id, |t| {
         t.status = "active".into();
         t.error = None;
+        t.speed = 0;
+        t.threads = 0;
+        t.web_segments.clear();
     });
+    drop(jobs);
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let tail: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    if let Some(err_out) = stderr {
-        let tail2 = tail.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            for line in BufReader::new(err_out).lines().flatten() {
-                let t = line.trim().to_string();
-                if t.is_empty() {
-                    continue;
-                }
-                let mut v = tail2.lock().unwrap();
-                v.push(t);
-                if v.len() > 6 {
-                    v.remove(0);
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
                 }
             }
         });
     }
-    let tail3 = tail.clone();
-    let eng = engine.clone();
-    let tid = task_id.clone();
+    let stderr = child.stderr.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut last_error = None;
+            let mut last_line = None;
+            for line in BufReader::new(out).lines().map_while(Result::ok).filter(|line| !line.trim().is_empty()) {
+                if let Some(error) = line.strip_prefix("ERROR: ") {
+                    last_error = Some(error.to_string());
+                }
+                last_line = Some(line);
+            }
+            last_error.or(last_line)
+        })
+    });
     std::thread::spawn(move || {
-        if let Some(out) = stdout {
-            for line in BufReader::new(out).lines().flatten() {
-                if let Some(rest) = line.strip_prefix("[FS]") {
-                    let f: Vec<&str> = rest.split('|').collect();
-                    let num = |i: usize| -> Option<u64> {
-                        f.get(i).and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v.max(0.0) as u64)
-                    };
-                    let done = num(0).unwrap_or(0);
-                    let total = num(1).or_else(|| num(2)).unwrap_or(0);
-                    let sp = num(3).unwrap_or(0);
-                    update_task(&eng, &tid, |t| {
-                        if total > 0 {
-                            t.total = total;
+        let mut tracks: HashMap<String, VideoTrack> = HashMap::new();
+        let mut last_bytes = Instant::now();
+        let mut merging = false;
+        let mut timed_out = false;
+        let mut final_path = None;
+        let status = loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            match receive.recv_timeout(Duration::from_millis(500)) {
+                Ok(line) => {
+                    if let Some(progress) = ytdlp_progress(&line) {
+                        let entry = tracks.entry(progress.track.to_string()).or_default();
+                        if entry.fragments.id.is_empty() {
+                            entry.fragments.id = progress.track.to_owned();
                         }
-                        t.done = done;
-                        t.speed = sp;
-                        t.status = "active".into();
-                    });
-                } else if let Some(rest) = line.strip_prefix("[download] Destination: ") {
-                    set_name_from_path(&eng, &tid, rest.trim());
-                } else if let Some(idx) = line.find("[Merger] Merging formats into ") {
-                    let rest = &line[idx + "[Merger] Merging formats into ".len()..];
-                    set_name_from_path(&eng, &tid, rest.trim().trim_matches('"'));
-                } else if Path::new(line.trim()).is_absolute() && Path::new(line.trim()).exists() {
-                    // Windows 的绝对路径是 D:\... 不是 /...，之前只认 '/' 导致
-                    // 拿不到 after_move 的最终文件名，任务名和体积都补不上
-                    set_name_from_path(&eng, &tid, line.trim());
-                } else if line.starts_with('/') && Path::new(line.trim()).exists() {
-                    set_name_from_path(&eng, &tid, line.trim());
-                }
-            }
-        }
-        let status = child.wait().ok();
-        eng.ytdlp_pids.lock().unwrap().remove(&tid);
-        let ok = status.map(|s| s.success()).unwrap_or(false);
-        if !ok {
-            let msg = {
-                let v = tail3.lock().unwrap();
-                v.last().cloned().unwrap_or_default()
-            };
-            let mut msg = if msg.is_empty() { "yt-dlp 退出异常（无错误输出）".to_string() } else { msg };
-            // 这条 warning 是"缺 JS 运行时"，报错文本对用户没意义，换成能自救的说法
-            if msg.contains("JavaScript runtime") {
-                msg = "YouTube 解析需要 JS 运行时（deno）。程序正在后台自动补装，装好后点「继续下载」重试".to_string();
-            }
-            update_task(&eng, &tid, |t| t.error = Some(msg.chars().take(160).collect()));
-        }
-        let mut size = 0u64;
-        if ok {
-            let (dir, name) = {
-                let tasks = eng.tasks.lock().unwrap();
-                tasks.iter().find(|t| t.id == tid).map(|t| (t.dir.clone(), t.name.clone())).unwrap_or_default()
-            };
-            if let Ok(meta) = fs::metadata(Path::new(&dir).join(&name)) {
-                size = meta.len();
-            }
-            // 合并封装后扩展名会变（选的 .mp4 可能落成 .mkv），预估的名字就找不到了。
-            // 兜底：在下载目录里找"最近 15 分钟内新增、文件名主干与任务名一致"的文件。
-            if size == 0 {
-                if let Some(p) = newest_sibling(&dir, &name) {
-                    if let Ok(meta) = fs::metadata(&p) {
-                        size = meta.len();
+                        if progress.downloaded > entry.downloaded {
+                            last_bytes = Instant::now();
+                        }
+                        entry.downloaded = entry.downloaded.max(progress.downloaded);
+                        if progress.finished {
+                            entry.exact_size = Some(progress.downloaded);
+                            entry.downloaded = progress.downloaded;
+                        } else if entry.exact_size.is_none() {
+                            entry.exact_size = progress.total;
+                            if let Some(estimate) = progress.estimate {
+                                entry.estimate = estimate;
+                            }
+                        }
+                        entry.fragments.count = entry.fragments.count.max(progress.fragment_count);
+                        if entry.fragments.count > 1 {
+                            if progress.finished {
+                                finish_video_fragments(&mut entry.fragments);
+                            } else if let Some(path) = &progress.temporary {
+                                if entry.last_scan.is_none_or(|time| time.elapsed() >= Duration::from_millis(650)) {
+                                    update_video_fragments(path, entry);
+                                    entry.last_scan = Some(Instant::now());
+                                }
+                            }
+                        }
+                        let done = tracks.values().map(|track| track.downloaded).sum::<u64>();
+                        let total = tracks.values().map(VideoTrack::total).sum::<u64>();
+                        let estimated = tracks.values().any(|track| track.exact_size.is_none());
+                        let mut web_segments: Vec<_> = tracks.values().filter(|track| track.fragments.count > 1)
+                            .map(|track| track.fragments.clone()).collect();
+                        web_segments.sort_by(|a, b| a.audio.cmp(&b.audio).then(a.id.cmp(&b.id)));
+                        update_task(&engine, &task_id, |t| {
+                            if t.status == "active" {
+                                if total > 0 {
+                                    t.total = total;
+                                    t.total_estimated = estimated;
+                                }
+                                t.done = t.done.max(done);
+                                t.speed = progress.speed;
+                                t.threads = t.threads.max(fragments.min(progress.fragment_count));
+                                t.web_segments = web_segments;
+                                if let Some(path) = progress.temporary {
+                                    t.current_media_file = Some(path);
+                                }
+                            }
+                        });
+                    } else if let Some(plan) = line.strip_prefix("[FSPLAN]") {
+                        if let Ok(formats) = serde_json::from_str::<Vec<Value>>(plan) {
+                            for format in formats {
+                                if let Some(id) = format.get("format_id").and_then(Value::as_str) {
+                                    tracks.entry(id.to_string()).or_insert_with(|| VideoTrack::from_format(&format));
+                                }
+                            }
+                        }
+                    } else if let Some(metadata) = line.strip_prefix("[FSMETA]") {
+                        if let Ok(info) = serde_json::from_str::<Value>(metadata) {
+                            if tracks.is_empty() {
+                                if let Some(id) = info.get("format_id").and_then(Value::as_str) {
+                                    tracks.insert(id.to_string(), VideoTrack::from_format(&info));
+                                }
+                            }
+                            if let Some(title) = info.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                let ext = info.get("ext").and_then(Value::as_str).unwrap_or("mp4");
+                                update_task(&engine, &task_id, |t| {
+                                    t.name = format!("{title}.{ext}");
+                                    t.fmt = ext.to_uppercase();
+                                    t.kind = "video".into();
+                                });
+                            }
+                        }
+                    } else if line.starts_with("[FSPOST]Merger") || line.starts_with("[Merger]") {
+                        if !merging {
+                            last_bytes = Instant::now();
+                            merging = true;
+                        }
+                        update_task(&engine, &task_id, |t| {
+                            if t.status == "active" {
+                                t.status = "merging".into();
+                                t.speed = 0;
+                            }
+                        });
+                    } else if let Some(path) = line.strip_prefix("[FSFILE]") {
+                        final_path = Some(path.trim().to_string());
                     }
-                    set_name_from_path(&eng, &tid, &p);
                 }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => break None,
+                },
             }
+            if last_bytes.elapsed() >= Duration::from_secs(if merging { 600 } else { 55 }) {
+                timed_out = true;
+                platform::kill_download_process(pid);
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        };
+        let error = stderr.and_then(|reader| reader.join().ok().flatten());
+        let mut jobs = engine.ytdlp_pids.lock().unwrap();
+        if jobs.get(&task_id) != Some(&pid) {
+            return;
         }
-        update_task(&eng, &tid, |t| {
-            if ok {
-                if size > 0 {
-                    t.total = size;
-                    t.done = size;
-                } else if t.total > 0 {
-                    t.done = t.total;
-                }
-                t.status = "done".into();
-                t.speed = 0;
-                t.error = None;
-            } else if t.status != "paused" && t.status != "removed" {
-                t.status = "error".into();
-                if t.error.is_none() {
-                    t.error = Some("yt-dlp 退出异常".into());
-                }
-            }
+        jobs.remove(&task_id);
+        let exited_ok = status.is_some_and(|status| status.success());
+        let final_file = final_path.as_deref().and_then(|path| {
+            let meta = fs::metadata(path).ok()?;
+            (meta.is_file() && meta.len() > 0).then_some((path, meta.len()))
         });
-        eng.save_tasks();
-        // 失败自动重连：网络抽风、源站临时 403 这类问题，隔几秒再来一遍通常就好了。
-        // 连着重试 3 次都失败才算真失败（用户手动暂停/移除的不算）
-        if !ok {
-            let tries = {
-                let mut m = eng.ytdlp_tries.lock().unwrap();
-                let e = m.entry(tid.clone()).or_insert(0);
-                *e += 1;
-                *e
-            };
-            let alive = {
-                let tasks = eng.tasks.lock().unwrap();
-                tasks.iter().find(|t| t.id == tid).map(|t| t.status != "paused" && t.status != "removed").unwrap_or(false)
-            };
-            if alive && tries <= 3 {
-                let wait = 2u64.pow(tries as u32) + 1;
-                let reason = {
-                    let v = tail3.lock().unwrap();
-                    v.last().cloned().unwrap_or_default().chars().take(120).collect::<String>()
-                };
-                update_task(&eng, &tid, |t| {
-                    t.status = "active".into();
-                    t.done = 0;
+        let ok = exited_ok && final_file.is_some();
+        let mut retry_after = None;
+        if let Some((path, size)) = final_file.filter(|_| exited_ok) {
+            set_name_from_path(&engine, &task_id, path);
+            update_task(&engine, &task_id, |t| {
+                if t.status != "paused" && t.status != "removed" {
+                    t.total = size;
+                    t.total_estimated = false;
+                    t.current_media_file = None;
+                    t.web_segments.clear();
+                    t.done = t.total;
+                    t.status = "done".into();
                     t.speed = 0;
-                    t.error = Some(format!("第 {tries} 次中断，{wait} 秒后自动重连 · {reason}"));
-                });
-                eng.save_tasks();
-                std::thread::sleep(std::time::Duration::from_secs(wait));
-                spawn_ytdlp(eng.clone(), tid.clone());
-                return;
-            }
+                    t.error = None;
+                }
+            });
+            engine.ytdlp_tries.lock().unwrap().remove(&task_id);
         } else {
-            eng.ytdlp_tries.lock().unwrap().remove(&tid);
-        }
-        if ok {
-            let video = {
-                let tasks = eng.tasks.lock().unwrap();
-                tasks.iter().find(|t| t.id == tid).map(|t| t.kind == "video" && t.thumb.is_none()).unwrap_or(false)
+            let reason = if timed_out && merging {
+                "音画合并超时，请检查下载目录和磁盘剩余空间".to_string()
+            } else if timed_out {
+                "55 秒内未收到视频数据，请检查到视频源的网络连接".to_string()
+            } else if exited_ok {
+                "下载进程已退出，但找不到成品文件".to_string()
+            } else {
+                error.unwrap_or_else(|| "yt-dlp 未能完成下载".into())
             };
-            if video {
-                spawn_thumb(eng.clone(), tid.clone());
+            let lower = reason.to_ascii_lowercase();
+            let retryable = (timed_out && !merging) || ["timeout", "timed out", "connection", "http error 403", "http error 429", "http error 5"]
+                .iter().any(|word| lower.contains(word));
+            let attempts = {
+                let mut tries = engine.ytdlp_tries.lock().unwrap();
+                let count = tries.entry(task_id.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            update_task(&engine, &task_id, |t| {
+                if t.status == "paused" || t.status == "removed" {
+                    return;
+                }
+                let reason: String = reason.chars().take(240).collect();
+                t.speed = 0;
+                if retryable && attempts <= 2 {
+                    let wait = 2u64.pow(attempts) + 1;
+                    retry_after = Some(wait);
+                    t.status = "active".into();
+                    t.error = Some(format!("{wait} 秒后重试 · {reason}"));
+                } else {
+                    t.status = "error".into();
+                    t.error = Some(reason);
+                }
+            });
+        }
+        drop(jobs);
+        engine.save_tasks();
+        if let Some(wait) = retry_after {
+            std::thread::sleep(Duration::from_secs(wait));
+            let retry = engine.tasks.lock().unwrap().iter()
+                .any(|t| t.id == task_id && t.status == "active" && t.error.is_some());
+            if retry {
+                spawn_ytdlp(engine, task_id);
+            }
+        } else if ok {
+            let needs_thumbnail = engine.tasks.lock().unwrap().iter()
+                .any(|t| t.id == task_id && t.status == "done" && t.kind == "video" && t.thumb.is_none());
+            if needs_thumbnail {
+                spawn_thumb(engine, task_id);
             }
         }
     });
-}
-
-/// 在目录里找刚生成、文件名主干与期望名一致的文件（合并换封装时扩展名会变）
-fn newest_sibling(dir: &str, want: &str) -> Option<String> {
-    let stem = Path::new(want).file_stem()?.to_string_lossy().to_string();
-    if stem.is_empty() {
-        return None;
-    }
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(Duration::from_secs(900))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for ent in fs::read_dir(dir).ok()?.flatten() {
-        let p = ent.path();
-        let Some(name) = p.file_name().map(|s| s.to_string_lossy().to_string()) else { continue };
-        if !name.starts_with(&stem) {
-            continue;
-        }
-        if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".aria2") {
-            continue;
-        }
-        let Ok(meta) = ent.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(modified) = meta.modified() else { continue };
-        if modified < cutoff {
-            continue;
-        }
-        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
-            best = Some((modified, p.to_string_lossy().to_string()));
-        }
-    }
-    best.map(|(_, p)| p)
 }
 
 fn set_name_from_path(engine: &Arc<Engine>, id: &str, path: &str) {
@@ -1538,6 +1789,11 @@ async fn sync_tasks(engine: &Arc<Engine>) {
             }
             if let Some(files) = info.get("files").and_then(|f| f.as_array()) {
                 if let Some(p) = files.first().and_then(|f| f.get("path")).and_then(|p| p.as_str()) {
+                    let path = Path::new(p);
+                    if path.is_absolute() && t.output_file.as_deref() != Some(path) {
+                        t.output_file = Some(path.to_path_buf());
+                        changed = true;
+                    }
                     let name = base_name(p);
                     if !name.is_empty() {
                         t.name = name.clone();
@@ -1574,6 +1830,7 @@ struct TaskMeta {
     fmt: Option<String>,
     total: Option<u64>,
     res: Option<String>,
+    connection_limit: Option<u32>,
 }
 
 async fn add_task_impl(
@@ -1591,11 +1848,11 @@ async fn add_task_impl(
     if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("magnet:") {
         return Err("只支持 http/https 链接或磁力链".into());
     }
+    let use_aria = url.starts_with("magnet:") || !wants_ytdlp(url);
     {
         let tasks = engine.tasks.lock().unwrap();
-        // 只排除"已移除"的：失败过的同链接再点一次，应该是回到那条任务重试，
-        // 而不是又长出一条同名任务（之前就是这样叠出三条互相抢文件的）
-        if let Some(t) = tasks.iter().find(|t| t.url == url && t.status != "removed") {
+        if let Some(t) = tasks.iter().find(|t| t.url == url && t.status != "removed"
+            && (use_aria || sel.is_none() || t.sel == sel)) {
             return Ok(t.id.clone());
         }
     }
@@ -1605,7 +1862,6 @@ async fn add_task_impl(
     let _ = fs::create_dir_all(&dir);
     let ext = ext_of(url);
     let (kind, fmt) = kind_of_ext(&ext);
-    let use_aria = url.starts_with("magnet:") || !wants_ytdlp(url);
 
     let id = rand_id("t");
     let name = {
@@ -1628,6 +1884,13 @@ async fn add_task_impl(
         thumb: None,
         segments: Vec::new(),
         threads: 0,
+        web_segments: Vec::new(),
+        total_estimated: !use_aria,
+        current_media_file: None,
+        output_file: None,
+        connection_limit: meta.connection_limit.map(conn_count),
+        label_video_output: !use_aria && sel.is_some(),
+        youtube_fragments: !use_aria && is_youtube_host(&host_of(url)),
         source: if use_aria { "aria".into() } else { "ytdlp".into() },
         gid: None,
         sel,
@@ -1741,15 +2004,104 @@ async fn add_task(
     fmt: Option<String>,
     total: Option<u64>,
     res: Option<String>,
+    connection_limit: Option<u32>,
 ) -> Result<String, String> {
-    let meta = TaskMeta { name, kind, fmt, total, res };
+    let meta = TaskMeta { name, kind, fmt, total, res, connection_limit };
     add_task_impl(&state, &url, dir, sel, meta, true).await
+}
+
+fn task_output_path(task: &Task) -> PathBuf {
+    task.output_file.clone().unwrap_or_else(|| Path::new(&task.dir).join(&task.name))
+}
+
+fn completed_output_missing(task: &Task) -> bool {
+    if task.status != "done" || task.dir.is_empty() || task.name.is_empty() {
+        return false;
+    }
+    // 旧版磁力任务可能保存到子目录，没有记录完整路径时不能判定已删除。
+    if task.output_file.is_none() && (task.url.starts_with("magnet:") || ext_of(&task.url) == "torrent") {
+        return false;
+    }
+    let path = task_output_path(task);
+    path.is_absolute()
+        && matches!(path.try_exists(), Ok(false))
+        && path.ancestors().last().is_some_and(|root| matches!(root.try_exists(), Ok(true)))
+}
+
+fn display_tasks(mut tasks: Vec<Task>) -> Vec<Task> {
+    for task in &mut tasks {
+        if completed_output_missing(task) {
+            task.status = "file-deleted".into();
+        }
+    }
+    tasks
 }
 
 #[tauri::command]
 async fn list_tasks(state: State<'_, Arc<Engine>>) -> Result<Vec<Task>, String> {
     sync_tasks(&state).await;
-    Ok(state.tasks.lock().unwrap().clone())
+    let tasks = state.tasks.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || display_tasks(tasks)).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn redownload_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    let previous = {
+        let mut tasks = state.tasks.lock().unwrap();
+        let task = tasks.iter_mut().find(|task| task.id == id).ok_or("任务不存在")?;
+        if !completed_output_missing(task) {
+            return Err("原文件仍存在，或任务已重新开始".into());
+        }
+        let previous = task.clone();
+        task.status = "waiting".into();
+        task.done = 0;
+        task.speed = 0;
+        task.error = None;
+        task.gid = None;
+        task.current_media_file = None;
+        task.output_file = None;
+        task.web_segments.clear();
+        for segment in &mut task.segments {
+            segment.done = 0;
+            segment.speed = 0;
+            segment.status = "waiting".into();
+        }
+        previous
+    };
+
+    if previous.source == "aria" {
+        let result = if previous.url.starts_with("magnet:") || ext_of(&previous.url) == "torrent" {
+            aria_add_torrent(&state, &previous.url, &previous.dir, false).await
+        } else {
+            aria_add_uri(&state, &previous.url, &previous.dir, None, false).await
+        };
+        let gid = match result {
+            Ok(gid) => gid,
+            Err(error) => {
+                update_task(&state, &id, |task| {
+                    if task.status == "waiting" && task.gid.is_none() {
+                        *task = previous;
+                    }
+                });
+                return Err(error);
+            }
+        };
+        let accepted = {
+            let mut tasks = state.tasks.lock().unwrap();
+            tasks.iter_mut().find(|task| task.id == id && task.status == "waiting" && task.gid.is_none())
+                .map(|task| task.gid = Some(gid.clone())).is_some()
+        };
+        if !accepted {
+            let _ = rpc(&state, "aria2.forceRemove", json!([gid])).await;
+        }
+    } else if previous.source == "fast" {
+        start_fast(state.inner().clone(), id);
+    } else {
+        state.ytdlp_tries.lock().unwrap().remove(&id);
+        spawn_ytdlp(state.inner().clone(), id);
+    }
+    state.save_tasks();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1767,7 +2119,7 @@ async fn pause_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), Str
             rpc(&state, "aria2.pause", json!([gid])).await?;
         }
     } else if let Some(pid) = state.ytdlp_pids.lock().unwrap().remove(&id) {
-        platform::kill_pid(pid);
+        platform::kill_download_process(pid);
     }
     update_task(&state, &id, |t| t.status = "paused".into());
     state.save_tasks();
@@ -1822,6 +2174,7 @@ async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
             });
         }
     } else {
+        state.ytdlp_tries.lock().unwrap().remove(&id);
         update_task(&state, &id, |t| {
             t.status = "waiting".into();
             t.error = None;
@@ -1849,7 +2202,7 @@ async fn remove_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
             let _ = rpc(&state, "aria2.forceRemove", json!([gid])).await;
         }
     } else if let Some(pid) = state.ytdlp_pids.lock().unwrap().remove(&id) {
-        platform::kill_pid(pid);
+        platform::kill_download_process(pid);
     }
     update_task(&state, &id, |t| {
         t.status = "removed".into();
@@ -1883,7 +2236,7 @@ async fn purge_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), Str
 
 #[tauri::command]
 async fn clear_completed(state: State<'_, Arc<Engine>>) -> Result<(), String> {
-    state.tasks.lock().unwrap().retain(|t| t.status != "done");
+    state.tasks.lock().unwrap().retain(|t| t.status != "done" || completed_output_missing(t));
     if state.alive.load(Ordering::SeqCst) {
         let _ = rpc(&state, "aria2.purgeDownloadResult", json!([])).await;
     }
@@ -1898,7 +2251,7 @@ async fn pause_all(state: State<'_, Arc<Engine>>) -> Result<(), String> {
     }
     let pids: Vec<u32> = state.ytdlp_pids.lock().unwrap().drain().map(|(_, p)| p).collect();
     for pid in pids {
-        platform::kill_pid(pid);
+        platform::kill_download_process(pid);
     }
     let fast_ids: Vec<String> = {
         let mut tasks = state.tasks.lock().unwrap();
@@ -2005,30 +2358,31 @@ fn win_drag_end(state: State<'_, Arc<Engine>>) {
 
 #[tauri::command]
 fn open_task_dir(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
-    let (dir, name) = {
-        let tasks = state.tasks.lock().unwrap();
-        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
-        (t.dir.clone(), t.name.clone())
-    };
-    let full = Path::new(&dir).join(&name);
-    if full.exists() {
-        platform::reveal_in_folder(&full);
+    let task = state.tasks.lock().unwrap().iter().find(|t| t.id == id)
+        .cloned().ok_or("任务不存在")?;
+    let dir = Path::new(&task.dir);
+    let final_file = task_output_path(&task);
+    let partial = task.current_media_file.filter(|path| path.is_file());
+    if final_file.is_file() {
+        platform::reveal_in_folder(&final_file).map_err(|error| format!("无法定位文件：{error}"))
+    } else if let Some(path) = partial {
+        platform::reveal_in_folder(&path).map_err(|error| format!("无法定位正在下载的文件：{error}"))
+    } else if let Some(folder) = final_file.parent().filter(|folder| folder.is_dir()).or_else(|| dir.is_dir().then_some(dir)) {
+        platform::open_folder(folder).map_err(|error| format!("无法打开保存目录：{error}"))
     } else {
-        open_path(&dir);
+        Err(format!("保存目录不存在：{}", dir.display()))
     }
-    Ok(())
 }
 
 #[tauri::command]
 fn open_task_file(state: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
-    let (dir, name) = {
+    let full = {
         let tasks = state.tasks.lock().unwrap();
-        let t = tasks.iter().find(|t| t.id == id).ok_or("任务不存在")?;
-        (t.dir.clone(), t.name.clone())
+        let task = tasks.iter().find(|task| task.id == id).ok_or("任务不存在")?;
+        task_output_path(task)
     };
-    let full = Path::new(&dir).join(&name);
-    if !full.exists() {
-        return Err("文件还没下载好".into());
+    if !full.is_file() {
+        return Err("找不到本地文件".into());
     }
     open_path(full.to_string_lossy().as_ref());
     Ok(())
@@ -2139,6 +2493,7 @@ struct Quality {
     label: String,
     size: u64,
     height: u32,
+    hdr: bool,
 }
 
 #[derive(Serialize)]
@@ -2151,42 +2506,46 @@ struct Analysis {
     kind: String,
     height: Option<u32>,
     source: String,
+    direct_download: bool,
     qualities: Vec<Quality>,
     error: Option<String>,
 }
 
-fn fps_text(fps: f32) -> &'static str {
-    if fps >= 50.0 {
-        "60fps"
-    } else if fps >= 25.0 {
-        "30fps"
-    } else if fps > 0.0 {
-        "24fps"
-    } else {
-        ""
+fn configure_ytdlp(cmd: &mut Command) {
+    if let Some(proxy) = system_proxy() {
+        cmd.arg("--proxy").arg(proxy);
+    }
+    if let Some((kind, path)) = js_runtime() {
+        cmd.arg("--js-runtimes").arg(format!("{kind}:{}", path.display()));
     }
 }
 
-async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
+async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Result<Analysis, String> {
     let mut cmd = tokio::process::Command::new(exe);
-    if let Some(px) = system_proxy() {
-        cmd.arg("--proxy").arg(px);
-    }
-    cmd.args(["-J", "--no-warnings", "--no-playlist", "--skip-download", url])
+    configure_ytdlp(cmd.as_std_mut());
+    platform::hide_console(cmd.as_std_mut());
+    cmd.args(["-J", "--no-playlist", "--skip-download", "--no-color", "--", url])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.as_std_mut().creation_flags(0x0800_0000);
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "视频解析超时，请检查网络连接后重试".to_string())?
+        .map_err(|error| format!("无法启动 yt-dlp：{error}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = stderr.lines().rev().find_map(|line| line.strip_prefix("ERROR: "));
+        return Err(reason.unwrap_or("yt-dlp 无法解析此链接").chars().take(500).collect());
     }
-    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.ok()?.ok()?;
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "yt-dlp 返回了无法识别的视频信息".to_string())?;
     let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
 
     let formats = v.get("formats").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-    let mut qs: Vec<(u32, f32, String, String, u64)> = Vec::new();
-    for f in formats.iter() {
+    let youtube = is_youtube_host(&host_of(url));
+    let mut qs = Vec::new();
+    // 同画质优先使用可按字节分段的 YouTube 格式，其余沿用 yt-dlp 的优先级。
+    for f in formats.iter().rev() {
         let vcodec = f.get("vcodec").and_then(|x| x.as_str()).unwrap_or("none");
         if vcodec == "none" {
             continue;
@@ -2201,42 +2560,48 @@ async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
         if id.is_empty() {
             continue;
         }
-        let size = f
-            .get("filesize")
-            .and_then(|x| x.as_u64())
-            .or_else(|| f.get("filesize_approx").and_then(|x| x.as_u64()))
-            .unwrap_or(0);
-        qs.push((h, fps, id, ext, size));
+        let exact_size = f.get("filesize").and_then(Value::as_u64).filter(|size| *size > 0);
+        let size = exact_size.or_else(|| f.get("filesize_approx").and_then(Value::as_u64)).unwrap_or(0);
+        let protocol = f.get("protocol").and_then(Value::as_str);
+        let byte_ranges = youtube && exact_size.is_some() && matches!(protocol, Some("https" | "http"));
+        let range = f.get("dynamic_range").and_then(Value::as_str).unwrap_or("");
+        let hdr = range.starts_with("HDR") || matches!(range, "HLG" | "DV");
+        qs.push((h, fps, id, ext, size, hdr, byte_ranges));
     }
     qs.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-            .then(b.4.cmp(&a.4))
+            .then(b.1.total_cmp(&a.1))
+            .then(b.6.cmp(&a.6))
     });
-    let mut uniq: Vec<(u32, f32, String, String, u64)> = Vec::new();
+    let mut uniq: Vec<_> = Vec::new();
     for q in qs {
-        if !uniq.iter().any(|u| u.0 == q.0 && (u.1 - q.1).abs() < 1.0) {
+        if !uniq.iter().any(|u: &(u32, f32, String, String, u64, bool, bool)| {
+            u.0 == q.0 && (u.1 - q.1).abs() < 1.0 && u.3 == q.3 && u.5 == q.5
+        }) {
             uniq.push(q);
         }
     }
-    uniq.truncate(6);
     if uniq.is_empty() {
-        return None;
+        return Err("未解析到可下载的视频画质".into());
     }
     let best = uniq[0].clone();
     let ext = best.3.clone();
     let name = if title.is_empty() { format!("{}.{}", base_name(url), ext) } else { format!("{}.{}", title, ext) };
     let qualities: Vec<Quality> = uniq
         .iter()
-        .map(|(h, fps, id, ext, size)| Quality {
-            id: id.clone(),
-            label: format!("{}p {} · {}", h, fps_text(*fps), ext.to_uppercase()),
-            size: *size,
-            height: *h,
+        .map(|(h, fps, id, ext, size, hdr, _)| {
+            let fps_label = if *fps > 0.0 { format!(" {fps:.0}fps") } else { String::new() };
+            Quality {
+                id: id.clone(),
+                label: format!("{h}p{fps_label} · {}", ext.to_uppercase()),
+                size: *size,
+                height: *h,
+                hdr: *hdr,
+            }
         })
         .collect();
     let kind = if matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "flac" | "wav") { "audio" } else { "video" };
-    Some(Analysis {
+    Ok(Analysis {
         ok: true,
         name,
         size: best.4,
@@ -2244,6 +2609,7 @@ async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Option<Analysis> {
         kind: kind.into(),
         height: Some(best.0),
         source: "ytdlp".into(),
+        direct_download: false,
         qualities,
         error: None,
     })
@@ -2260,6 +2626,7 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
         kind: String::new(),
         height: None,
         source: String::new(),
+        direct_download: false,
         qualities: Vec::new(),
         error: Some(msg.to_string()),
     };
@@ -2286,6 +2653,7 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
             kind: "torrent".into(),
             height: None,
             source: "aria".into(),
+            direct_download: false,
             qualities: Vec::new(),
             error: None,
         });
@@ -2293,19 +2661,24 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
 
     // 视频站点 / m3u8 交给 yt-dlp 先解析，拿到标题、清晰度和体积
     if wants_ytdlp(&url) {
-        if let Some(exe) = state.ytdlp_exe() {
-            if let Some(a) = ytdlp_analysis(exe, &url).await {
-                return Ok(a);
-            }
-        }
+        let Some(exe) = state.ytdlp_exe() else {
+            return Ok(err("找不到 yt-dlp，无法解析此视频"));
+        };
+        return Ok(ytdlp_analysis(exe, &url).await.unwrap_or_else(|message| err(&message)));
     }
 
     let ext = ext_of(&url);
     let (kind, fmt) = kind_of_ext(&ext);
     let mut name = base_name(&url);
     let mut size = 0u64;
+    let mut direct_download = is_direct_file(&url);
     if let Some(p) = probe(&url).await {
-        if let Some(n) = p.name.clone() {
+        let content_type = p.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+        direct_download = content_type != "text/html" && content_type != "application/xhtml+xml"
+            && (direct_download || p.name.is_some()
+                || ["audio/", "video/", "image/"].iter().any(|prefix| content_type.starts_with(prefix))
+                || matches!(content_type, "application/octet-stream" | "application/pdf"));
+        if let Some(n) = p.name {
             if !n.is_empty() {
                 name = n;
             }
@@ -2326,6 +2699,7 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
         kind: k.into(),
         height: None,
         source: "http".into(),
+        direct_download,
         qualities: Vec::new(),
         error: None,
     })
@@ -2400,6 +2774,29 @@ fn list_dirs(state: State<'_, Arc<Engine>>, path: Option<String>) -> Result<DirL
     if !target.is_dir() {
         target = std::path::PathBuf::from(&fallback);
     }
+    browse_dir(target)
+}
+
+#[tauri::command]
+fn create_download_folder(parent: String, name: String) -> Result<DirListing, String> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.ends_with('.')
+        || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("请输入有效的文件夹名称".into());
+    }
+    let parent = Path::new(&parent);
+    if !parent.is_absolute() || !parent.is_dir() {
+        return Err("请先打开有效的目录".into());
+    }
+    let target = parent.join(name);
+    fs::create_dir(&target).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "此目录中已有同名文件或文件夹".into()
+        } else {
+            format!("无法新建文件夹：{error}")
+        }
+    })?;
     browse_dir(target)
 }
 
@@ -2519,7 +2916,7 @@ async fn set_settings(
 
 #[tauri::command]
 fn copy_extension_path(app: AppHandle, state: State<'_, Arc<Engine>>) -> Result<String, String> {
-    let src = extension_dir();
+    let src = extension_dir(&app);
     let dst = state.data_dir.join("extension");
     if src.exists() {
         copy_dir(&src, &dst).map_err(|e| e.to_string())?;
@@ -2527,7 +2924,6 @@ fn copy_extension_path(app: AppHandle, state: State<'_, Arc<Engine>>) -> Result<
     let path = dst.to_string_lossy().to_string();
     let _ = platform::write_clipboard(&path);
     open_path(&path);
-    let _ = app;
     Ok(path)
 }
 
@@ -2627,7 +3023,13 @@ async fn update_ytdlp() -> Result<String, String> {
 
 /// 兼容两种目录结构：仓库根即应用目录（src-tauri/../extension），
 /// 或老工作区的 tauri/ 子目录（src-tauri/../../extension）。
-fn extension_dir() -> PathBuf {
+fn extension_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(resources) = app.path().resource_dir() {
+        let packaged = resources.join("extension");
+        if packaged.join("manifest.json").is_file() {
+            return packaged;
+        }
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let up1 = manifest.parent().map(|p| p.join("extension")).unwrap_or_default();
     if up1.exists() {
@@ -2844,6 +3246,7 @@ fn start_sniff_server(engine: Arc<Engine>) {
                         .with_header(h("Access-Control-Allow-Origin", "*"))
                         .with_header(h("Access-Control-Allow-Methods", "POST, OPTIONS"))
                         .with_header(h("Access-Control-Allow-Headers", "content-type, x-dl-token"))
+                        .with_header(h("Access-Control-Allow-Private-Network", "true"))
                         .with_header(h("Access-Control-Max-Age", "86400")),
                 );
                 continue;
@@ -2860,8 +3263,15 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 continue;
             }
             if token != "fastsave-local" {
+                // 旧版 DL Shell 扩展发的是 dlshell-local：给它一句能看懂的提示，
+                // 别再让前端落到 (j.error || '未知错误') 里的"未知错误"
                 let _ = req.respond(
-                    tiny_http::Response::from_string("{\"ok\":false}").with_status_code(403).with_header(h("Access-Control-Allow-Origin", "*")),
+                    tiny_http::Response::from_string(
+                        "{\"ok\":false,\"error\":\"扩展版本过旧：请在 chrome://extensions 重新加载 FastSave 0.2.2\"}",
+                    )
+                    .with_status_code(403)
+                    .with_header(h("Content-Type", "application/json"))
+                    .with_header(h("Access-Control-Allow-Origin", "*")),
                 );
                 continue;
             }
@@ -2882,14 +3292,17 @@ fn start_sniff_server(engine: Arc<Engine>) {
             }
             let target = if src.is_empty() { page.clone() } else { src.clone() };
             let mode = engine.settings.lock().unwrap().sniff_mode.clone();
-            {
+            let new_resource = {
                 let mut sniff = engine.sniff.lock().unwrap();
-                if !sniff.iter().any(|s| s.url == target) {
+                if sniff.iter().any(|s| s.url == target) {
+                    false
+                } else {
                     sniff.insert(0, SniffItem { id: rand_id("s"), title: if title.is_empty() { target.clone() } else { title }, url: target.clone(), kind: "video".into(), page, at: now() });
+                    true
                 }
-            }
+            };
             // ask = 只进列表等人确认；queue = 自动入队（先暂停，不抢带宽）；auto = 直接开始
-            if mode != "ask" && sniff_auto_ok(&target) {
+            if new_resource && mode != "ask" && sniff_auto_ok(&target) {
                 let eng = engine.clone();
                 let t = target.clone();
                 let start_now = mode == "auto";
@@ -2910,13 +3323,85 @@ fn start_sniff_server(engine: Arc<Engine>) {
 
 static INSTANCE_LOCK: std::sync::OnceLock<Mutex<Option<std::net::TcpListener>>> = std::sync::OnceLock::new();
 
-/// 命令行里带的“下载链接”：open-with / 默认磁力链接 / 拖到 exe 上都会走这里
-fn external_arg() -> Option<String> {
-    std::env::args().skip(1).find(|a| {
-        let l = a.trim().to_ascii_lowercase();
-        l.starts_with("http://") || l.starts_with("https://") || l.starts_with("magnet:") || l.ends_with(".torrent")
-    })
+/// 外部入口：普通链接（open-with / magnet）或浏览器扩展通过 fastsave:// 协议拉起
+#[derive(Clone, Serialize)]
+struct IncomingLink {
+    url: String,
+    /// true = 用户在浏览器里点了“下载当前视频”，落地后直接开始下载
+    grab: bool,
 }
+
+fn grab_target(page: &str, src: &str) -> Option<String> {
+    let page = reqwest::Url::parse(page.trim()).ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
+    let src = reqwest::Url::parse(src.trim()).ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
+    // 老版本扩展可能仍传 YouTube 的音、画分轨。交给页面解析才能获得完整画质。
+    if let Some(url) = page.as_ref() {
+        let host = url.host_str().unwrap_or("");
+        if is_youtube_host(host) {
+            return Some(url.to_string());
+        }
+    }
+    src.or(page).map(|url| url.to_string())
+}
+
+/// 解析浏览器扩展用的 `fastsave://grab?page=...&src=...&title=...`。
+fn parse_grab_uri(s: &str) -> Option<String> {
+    let u = reqwest::Url::parse(s).ok()?;
+    if u.scheme() != "fastsave" || u.host_str() != Some("grab") {
+        return None;
+    }
+    let (mut src, mut page) = (String::new(), String::new());
+    for (k, v) in u.query_pairs() {
+        match k.as_ref() {
+            "src" => src = v.into_owned(),
+            "page" | "pageUrl" => page = v.into_owned(),
+            _ => {}
+        }
+    }
+    grab_target(&page, &src)
+}
+
+/// 命令行里带的“下载链接”：open-with / 默认磁力链接 / 拖到 exe 上都会走这里，
+/// 以及扩展在主程序没开时通过 fastsave:// 协议拉起的链接。
+fn external_arg() -> Option<IncomingLink> {
+    for a in std::env::args().skip(1) {
+        let t = a.trim();
+        if let Some(url) = parse_grab_uri(t) {
+            return Some(IncomingLink { url, grab: true });
+        }
+        let l = t.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("magnet:") || l.ends_with(".torrent") {
+            return Some(IncomingLink { url: t.to_string(), grab: false });
+        }
+    }
+    None
+}
+
+/// 注册 fastsave:// 协议（HKCU，按用户，免管理员）。
+/// 扩展在主程序没开时点“下载当前视频”，Windows 就会用这个协议把程序拉起来。
+#[cfg(target_os = "windows")]
+fn register_grab_scheme() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let base = r"HKCU\Software\Classes\fastsave";
+    let cmd = format!("\"{}\" \"%1\"", exe.display());
+    let _ = platform::hide_console(Command::new("reg").args([
+        "add", base, "/ve", "/t", "REG_SZ", "/d", "URL:FastSave Grab", "/f",
+    ]))
+    .output();
+    let _ = platform::hide_console(Command::new("reg").args([
+        "add", base, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f",
+    ]))
+    .output();
+    let _ = platform::hide_console(Command::new("reg").args([
+        "add", &format!("{base}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &cmd, "/f",
+    ]))
+    .output();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn register_grab_scheme() {}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -2926,12 +3411,21 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// 第二个实例：把链接（若有）交给正在跑的那个，然后自己退出
-fn forward_to_running(url: Option<&str>) {
+/// 第二个实例：把链接（若有）交给正在跑的那个，然后自己退出。
+/// 浏览器扩展拉起的链接走 /grab（落地即开始下载）；普通 open-with 仍走 /open。
+fn forward_to_running(incoming: Option<&IncomingLink>) {
     if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", 17899)) {
-        let body = url.unwrap_or("");
+        let (path, body, ctype) = match incoming {
+            Some(link) if link.grab => (
+                "/grab",
+                serde_json::json!({ "pageUrl": "", "src": link.url, "title": "" }).to_string(),
+                "application/json",
+            ),
+            Some(link) => ("/open", link.url.clone(), "text/plain"),
+            None => ("/open", String::new(), "text/plain"),
+        };
         let head = format!(
-            "POST /open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = s.write_all(head.as_bytes());
@@ -2940,6 +3434,13 @@ fn forward_to_running(url: Option<&str>) {
         let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
         let mut buf = String::new();
         let _ = s.read_to_string(&mut buf);
+    }
+}
+
+fn queue_incoming(app: &AppHandle, link: IncomingLink) {
+    if let Some(engine) = app.try_state::<Arc<Engine>>() {
+        engine.pending_links.lock().unwrap().push(link);
+        let _ = app.emit("fs-incoming", ());
     }
 }
 
@@ -2992,11 +3493,15 @@ fn start_instance_server(app: AppHandle) {
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
 
             if first.starts_with("OPTIONS") {
+                // Access-Control-Allow-Private-Network：Chrome 的新私有网络访问检查。
+                // 扩展的 service worker 从公网页面跳到 127.0.0.1 时，没有这个头会被预检拦掉，
+                // 表现就是"点了下载，主程序什么都没收到"。
                 let _ = s.write_all(
                     b"HTTP/1.1 204 No Content\r\n\
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Headers: *\r\n\
 Access-Control-Allow-Methods: POST, OPTIONS\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 continue;
@@ -3007,19 +3512,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 let link = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| {
-                        let page = v.get("pageUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        let src = v.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        // 扩展抓到的真实媒体地址优先：页面地址只能靠 yt-dlp 猜，而 B 站/微博/新闻站
-                        // 这类页面十有八九解析不出来，之前就是这么"点了下载却什么都没下"
-                        if src.starts_with("http") { Some(src) } else if !page.is_empty() { Some(page) } else { None }
+                        let page = v.get("pageUrl").and_then(Value::as_str).unwrap_or("");
+                        let src = v.get("src").and_then(Value::as_str).unwrap_or("");
+                        grab_target(page, src)
                     });
                 match link {
                     Some(u) => {
-                        if let Some(eng) = app.try_state::<Arc<Engine>>() {
-                            *eng.pending_url.lock().unwrap() = Some(u.clone());
-                        }
-                        let _ = app.emit("fs-grab", u);
+                        // 先把窗口拿到前台：前端收到事件后会 focus 输入框，窗口还藏着的话焦点会丢
                         show_main_window(&app);
+                        queue_incoming(&app, IncomingLink { url: u, grab: true });
                         let payload: &[u8] = r#"{"ok":true}"#.as_bytes();
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -3046,10 +3547,7 @@ Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\
             }
 
             if !body.is_empty() {
-                if let Some(eng) = app.try_state::<Arc<Engine>>() {
-                    *eng.pending_url.lock().unwrap() = Some(body.clone());
-                }
-                let _ = app.emit("fs-external", body.clone());
+                queue_incoming(&app, IncomingLink { url: body, grab: false });
             }
             show_main_window(&app);
             let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -3116,8 +3614,8 @@ fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn take_pending_url(state: State<'_, Arc<Engine>>) -> Option<String> {
-    state.pending_url.lock().unwrap().take()
+fn take_pending_links(state: State<'_, Arc<Engine>>) -> Vec<IncomingLink> {
+    std::mem::take(&mut *state.pending_links.lock().unwrap())
 }
 
 /// 真正退出（托盘“退出”、close_to_tray 关闭时用）
@@ -3134,7 +3632,7 @@ pub fn run() {
             let _ = INSTANCE_LOCK.set(Mutex::new(Some(l)));
         }
         Err(_) => {
-            forward_to_running(incoming_url.as_deref());
+            forward_to_running(incoming_url.as_ref());
             return;
         }
     }
@@ -3142,6 +3640,8 @@ pub fn run() {
     tauri::Builder::default()
         .setup(move |app| {
             provision_deno();
+            // 扩展在主程序没开时点“下载当前视频”：靠这个协议把程序拉起来
+            register_grab_scheme();
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir().unwrap_or_else(|_| home_dir().join(".fastsave"));
             fs::create_dir_all(&data_dir).ok();
@@ -3216,7 +3716,7 @@ pub fn run() {
                 .unwrap_or_default();
             // 重启后 aria2 的 gid 全部失效：未完成的分片任务统一置为暂停，恢复时重新发起
             for t in tasks.iter_mut() {
-                if !t.segments.is_empty()
+                if (t.source == "ytdlp" || !t.segments.is_empty())
                     && matches!(t.status.as_str(), "active" | "waiting" | "merging")
                 {
                     t.status = "paused".into();
@@ -3255,7 +3755,7 @@ pub fn run() {
                 ))),
                 limiter: Arc::new(Limiter::new()),
                 last_save: Mutex::new(None),
-                pending_url: Mutex::new(None),
+                pending_links: Mutex::new(incoming.clone().into_iter().collect()),
                 drag_origin: Mutex::new(None),
             });
             engine.limiter.set_mbps(engine.settings.lock().unwrap().limit);
@@ -3271,11 +3771,6 @@ pub fn run() {
             app.manage(engine.clone());
             start_sniff_server(engine.clone());
             start_instance_server(app.handle().clone());
-
-            // 第二个实例 / magnet 转发过来的链接先放在这里，等前端加载完取走
-            if let Some(u) = incoming.clone() {
-                *engine.pending_url.lock().unwrap() = Some(u);
-            }
 
             /* ---------- 托盘：显示 / 全部开始 / 全部暂停 / 退出 ---------- */
             {
@@ -3316,8 +3811,11 @@ pub fn run() {
             }
 
             // 开机自启 / 用户选了“启动后待在托盘”：不弹主窗口
-            let start_hidden = std::env::args().any(|a| a == "--hidden")
-                || engine.settings.lock().unwrap().start_hidden;
+            let launch_from_browser = std::env::args()
+                .any(|arg| arg.trim_end_matches('/').eq_ignore_ascii_case("fastsave://open"));
+            let start_hidden = incoming.is_none() && !launch_from_browser
+                && (std::env::args().any(|a| a == "--hidden")
+                    || engine.settings.lock().unwrap().start_hidden);
             if let Some(w) = app.get_webview_window("main") {
                 if start_hidden {
                     let _ = w.hide();
@@ -3349,8 +3847,10 @@ pub fn run() {
             analyze_url,
             pick_dir,
             list_dirs,
+            create_download_folder,
             clipboard_text,
             list_tasks,
+            redownload_task,
             pause_task,
             resume_task,
             remove_task,
@@ -3379,7 +3879,7 @@ pub fn run() {
             win_drag_to,
             win_drag_end,
             hide_to_tray,
-            take_pending_url,
+            take_pending_links,
             quit_app
         ])
         .on_window_event(|window, event| {
@@ -3583,6 +4083,14 @@ mod resume_tests {
             res: None,
             thumb: None,
             segments: segs,
+            threads: 2,
+            web_segments: Vec::new(),
+            total_estimated: false,
+            current_media_file: None,
+            output_file: None,
+            connection_limit: None,
+            label_video_output: false,
+            youtube_fragments: false,
             source: "fast".into(),
             gid: None,
             sel: None,

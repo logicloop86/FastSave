@@ -15,12 +15,14 @@
 
 ## 下载安装（免编译）
 
-不想自己编译就直接装正式版，两个平台都是原生安装包，装完即用，不需要额外装 Rust / Node：
+从 [GitHub Releases](https://github.com/logicloop86/FastSave/releases) 获取对应平台的正式安装包。运行应用无需 Rust 或 Node。
 
 | 平台 | 安装包 | 体积 | 系统要求 |
 | --- | --- | --- | --- |
-| Windows 10 / 11（x64） | `FastSave_0.4.0_x64-setup.exe`（NSIS，1.9 MB）<br>`FastSave_0.4.0_x64_en-US.msi`（2.6 MB） | ≈ 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
-| macOS 11+（Apple Silicon） | `FastSave_0.4.0_aarch64.dmg` | 2.9 MB | 无需 Rosetta，Intel 机器用 `x64` 包 |
+| Windows 10 / 11（x64） | `FastSave_0.4.1_x64-setup.exe`（NSIS） | ≈ 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS（Apple Silicon / Intel） | `FastSave_0.4.1_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，将 FastSave 拖进「应用程序」 |
+
+Windows 覆盖安装前请从系统托盘退出 FastSave，然后在安装向导中保留原安装范围与目录。Installer 会在写入前检查目录权限，并在覆盖时提示确认。
 
 安装包本体不含 aria2c / yt-dlp / ffmpeg 三个外部内核（体积小、也方便单独升级）。首次使用视频站点或磁力前，把这三个 exe 放进：
 
@@ -29,7 +31,7 @@
 
 直链多线程下载不依赖任何外部内核，装完就能用。检测逻辑见 [外部依赖](#外部依赖aria2c--yt-dlp--ffmpeg)。
 
-> 安装包未做代码签名：macOS 首次打开请右键 →「打开」；Windows 报 SmartScreen 点「更多信息 → 仍要运行」。
+> Windows 安装包未做 Authenticode 签名，macOS 安装包未做 Apple 公证。系统可能显示安全提示。
 
 > 截图为本机 macOS 实际运行效果（1200×780）：276 MB 直链正在 8 线程分片下载（4.04 MB/s，分片条绿色为已完成、蓝色为传输中）；左栏是核心功能、资源分类与磁盘卡片，底部是引擎状态、全局速率与分片并发。
 
@@ -66,8 +68,8 @@
 - **同链接去重**：队列里已存在且未删除 / 未出错的同一 URL，不会重复建任务。
 - **任务生命周期**：暂停 / 恢复 / 全部暂停 / 全部恢复 / 删除（进回收站）/ 还原 / 彻底删除 / 清空已完成。
 - **磁力、BT、无 Range 直链**：交给内置 aria2c JSON-RPC（`--split` 按连接数、`--max-tries 30`）。
-- **视频站点**：交给 yt-dlp 子进程，解析清晰度并选择格式。
-- **网页视频（HLS / DASH）并发拉片**：yt-dlp 默认一片一片顺序拉，本项目按连接数传 `--concurrent-fragments`，8 路同时拉分片再合并。
+- **视频站点**：解析后先显示清晰度、格式和本次连接数，点击「开始下载」才入队。能识别为原文件的直链可直接下载。
+- **网页视频并发下载**：HLS、DASH 和新建 YouTube 任务可按「每任务连接数」并行下载分片，再合并音画。实际并发受片数和源站限制。更新前的 YouTube 任务沿用原来的断点格式。
 - **YouTube 所需的 JS 运行时自动补装**：新版 yt-dlp 解 YouTube 签名必须有一个 JS 运行时（默认只认 deno），启动时自动探测 bin 里的 deno / PATH 里的 node，都没有就后台静默下载 deno 到 bin 目录，之后调用 yt-dlp 一律显式带 `--js-runtimes`。
 - **全局速率限制**：令牌桶，跨任务共享（设置里的「限速」）。
 - **磁盘统计**：实时读取目标磁盘的总量 / 已用 / 可用，左侧存储卡按百分比渲染。
@@ -242,20 +244,22 @@ cargo build --manifest-path src-tauri\Cargo.toml
 ### 打包正式版（安装包）
 
 ```bash
-# 需要 tauri-cli：cargo install tauri-cli --version "^2"  或  npm i && npx tauri
-npm run build          # = tauri build，release 编译 + 打包
-```
+# Windows x64
+npm ci
+npm run build -- --bundles nsis
 
-`bundle.targets` 已设为 `"all"`，产物落在 `src-tauri/target/release/bundle/`：
+# macOS，同一 DMG 支持 Apple Silicon 和 Intel
+npm ci
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run build -- --bundles dmg --target universal-apple-darwin
+```
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows | `bundle/nsis/FastSave_0.4.0_x64-setup.exe` | NSIS 安装包，可选安装目录、建开始菜单 / 桌面快捷方式 |
-| Windows | `bundle/msi/FastSave_0.4.0_x64_en-US.msi` | MSI 安装包，适合企业批量分发 |
-| macOS | `bundle/dmg/FastSave_0.4.0_aarch64.dmg` | Apple Silicon 磁盘映像（Intel 机器为 `x64`） |
-| macOS | `bundle/macos/FastSave.app` | 免安装应用包，直接拖进「应用程序」 |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.1_x64-setup.exe` | 可选择为当前用户或所有用户安装 |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.1_universal.dmg` | 通用磁盘映像 |
 
-两份 Windows 安装包只差封装方式，功能完全一致；不需要 WebView2 的用户机器上安装器会自动补装运行时（Win10/11 基本自带）。
+GitHub Actions 为版本标签分别打包 Windows 和 macOS，并检查 Windows 安装与覆盖、macOS 磁盘映像及应用架构。
 
 > 说明：当前没有做代码签名与公证。macOS 首次打开会被 Gatekeeper 拦（右键 →「打开」放行，或 `xattr -dr com.apple.quarantine /Applications/FastSave.app`）；Windows 可能弹 SmartScreen（「更多信息 → 仍要运行」）。
 
@@ -321,7 +325,13 @@ macOS 可用 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ## 版本与更新日志
 
-### v0.4.0（当前）
+### v0.4.1
+
+- 视频分片格显示固定分片组的累计进度，切换到音频时保留视频轨道的完成状态。
+- 顶栏显示资源嗅探、实际版本和 GitHub 链接，扩展恢复向桌面端上报媒体。设置的「关于」页提供本地更新记录。
+- Windows 安装器检查目录可写性并提示覆盖，支持当前用户及所有用户安装。
+
+### v0.4.0
 
 - **分片改成 1:1**：片数 = 连接数，最少 2 条，八段同起同落；设置项改名「每任务连接数」，填 1 也按 2 跑。
 - **网页视频并发拉片**：yt-dlp 传 `--concurrent-fragments`，HLS / DASH 不再是单片顺序拉。
@@ -338,7 +348,7 @@ macOS 可用 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ## Chrome 嗅探扩展
 
-`extension/` 是 MV3 扩展（**FastSave 0.2.1**，与主程序同名），不需要上架：
+`extension/` 是 MV3 扩展（**FastSave 0.2.4**，与主程序同名），不需要上架：
 
 1. 打开 `chrome://extensions`，右上角开启「开发者模式」。
 2. 点「加载已解压的扩展程序」，选本仓库的 `extension/` 目录。
@@ -346,8 +356,10 @@ macOS 可用 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 扩展做两件事：
 
-- `content.js` 给 `<video>` 挂角标按钮，点击直接把 `src` + 页面标题发给本地服务；
+- `content.js` 给 `<video>` 挂「下载当前视频」按钮（只在悬停的视频 / 正在播放的最大视频上出现），点击直接把 `src` + 页面标题发给本地服务；
 - `bg.js` 用 `webRequest` 观察媒体 / XHR 响应，命中音视频就上报。
+- 主程序没启动时，扩展会用 `fastsave://` 协议自动拉起 FastSave。Chrome 首次可能询问是否允许打开，视频解析完成后可在 FastSave 里选择清晰度和连接数。
+- 视频右上角的按钮在鼠标移到上面时会钉住位置，不会跟着 YouTube 首页的悬停预览乱跑。
 
 App 里「设置 → 复制扩展路径」会给到应用数据目录下的 `extension` 副本（用于把扩展拷出来加载）。
 

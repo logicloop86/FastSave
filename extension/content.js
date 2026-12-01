@@ -3,6 +3,28 @@
   // 而且 17899 是主程序的单实例端口，能把窗口弹到前台并直接开始下载。
   const attached = new WeakSet();
   const shadowRoots = new Set();
+  const buttons = new Map();
+  let hoverVideo = null;
+  let hoverRect = null;
+  let pointer = { x: -1, y: -1 };
+  let hideTimer = 0;
+  let lastHit = 0;
+
+  // 视频站点：页面里抓到的纯音频（点赞音效、背景乐）不能当视频下，交页面地址让主程序解析
+  const VIDEO_SITES = ['youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'douyin.com', 'iesdouyin.com',
+    'vimeo.com', 'twitter.com', 'x.com', 'instagram.com', 'facebook.com', 'tiktok.com', 'twitch.tv',
+    'dailymotion.com', 'weibo.com', 'ixigua.com', 'kuaishou.com'];
+  // 这些站点 yt-dlp 解析得动、还能拿到音画合并的清晰度：页面地址比单轨媒体流靠谱
+  // （YouTube/B 站嗅到的 googlevideo/upos 往往只有视频没有音轨，下下来是无声的）
+  const PAGE_FIRST = ['youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'vimeo.com', 'twitch.tv',
+    'twitter.com', 'x.com', 'dailymotion.com'];
+
+  function hostIn(list) {
+    const h = (location.hostname || '').toLowerCase();
+    return list.some(x => h === x || h.endsWith('.' + x));
+  }
+  function onVideoSite() { return hostIn(VIDEO_SITES); }
+  function onPageFirstSite() { return hostIn(PAGE_FIRST); }
 
   // 记录页面里创建的所有 shadow root（很多播放器把 <video> 藏在里面）
   try {
@@ -27,8 +49,39 @@
     const list = [video.currentSrc, video.src];
     const s = video.querySelector('source');
     if (s) list.push(s.src);
-    const found = list.find(x => x && !x.startsWith('blob:'));
+    const found = list.find(x => /^https?:\/\//i.test(x || ''));
     return found || '';
+  }
+
+  function youtubeHost(host) {
+    return ['youtube.com', 'youtu.be', 'youtube-nocookie.com'].some(
+      domain => host === domain || host.endsWith('.' + domain),
+    );
+  }
+
+  function youtubeWatchUrl(href) {
+    if (!URL.canParse(href, location.href)) return '';
+    const url = new URL(href, location.href);
+    if (!youtubeHost(url.hostname)) return '';
+    const [, section, pathId] = url.pathname.split('/');
+    let id;
+    if (url.hostname === 'youtu.be') id = section;
+    else if (section === 'watch') id = url.searchParams.get('v');
+    else if (['shorts', 'live', 'embed', 'v'].includes(section)) id = pathId;
+    return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? 'https://www.youtube.com/watch?v=' + id : '';
+  }
+
+  function youtubeTarget(video, pageUrl) {
+    const card = video && video.closest(
+      'yt-lockup-view-model, ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytm-video-with-context-renderer',
+    );
+    if (card) {
+      for (const link of card.querySelectorAll('a[href]')) {
+        const watch = youtubeWatchUrl(link.href);
+        if (watch) return watch;
+      }
+    }
+    return youtubeWatchUrl(pageUrl);
   }
 
   async function bestMedia() {
@@ -38,20 +91,115 @@
     } catch (e) { return null; }
   }
 
+  function launchApp(target) {
+    const query = target ? '?' + new URLSearchParams(target).toString() : '';
+    location.assign('fastsave://' + (target ? 'grab' : 'open') + query);
+  }
+
   async function send(video) {
     try {
-      const media = await bestMedia();
-      const r = await chrome.runtime.sendMessage({
-        type: 'grab',
-        pageUrl: location.href,
-        src: (media && media.url) || (video ? pickSource(video) : ''),
-        title: document.title,
-      });
-      if (r && r.ok) toast('已交给 FastSave，正在解析并下载');
-      else toast('失败：' + ((r && r.error) || '连不上 FastSave，先把程序打开'));
-    } catch (e) {
-      toast('连不上 FastSave，先把程序打开');
+      const pageUrl = location.href;
+      const title = document.title;
+      const youtube = youtubeHost(location.hostname);
+      const page = youtube ? youtubeTarget(video, pageUrl) : pageUrl;
+      if (youtube && !page) {
+        toast('未识别到具体的 YouTube 视频，请打开视频播放页后重试');
+        return;
+      }
+      const pageFirst = youtube || onPageFirstSite();
+      const source = !pageFirst && video ? pickSource(video) : '';
+      const windows = /^win/i.test(navigator.userAgentData?.platform || navigator.platform);
+      const target = { pageUrl: page, src: source, title };
+      if (windows) {
+        // 在原始点击事件内请求打开协议，保留浏览器所需的用户手势。
+        launchApp(pageFirst || source ? target : null);
+        if (pageFirst || source) {
+          toast('已请求打开 FastSave 并解析当前视频');
+          return;
+        }
+      }
+      if (!pageFirst && !source) {
+        const media = await bestMedia();
+        if (media && !(media.kind === 'audio' && (video || onVideoSite()))) {
+          target.src = media.url;
+        }
+      }
+      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target, waitForApp: windows });
+      if (result?.ok) toast('已交给 FastSave 解析');
+      else toast(result?.error || '连不上 FastSave，请确认程序已安装并允许浏览器打开它');
+    } catch (error) {
+      toast('无法交给 FastSave，请确认程序已安装并允许浏览器打开它');
     }
+  }
+
+  /* ---------------- 视频右上角按钮：只在悬停 / 正在播放的那个视频上出现 ---------------- */
+
+  function rectOf(video) {
+    const r = video.getBoundingClientRect();
+    return { top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  }
+  function visibleRect(r) {
+    return r.width >= 100 && r.height >= 60 && r.bottom > 0 && r.top < innerHeight;
+  }
+  function hideAllButtons() {
+    for (const b of buttons.values()) b.style.display = 'none';
+  }
+  function playingFallback() {
+    let best = null, area = 0;
+    for (const video of buttons.keys()) {
+      if (!video.isConnected || video.paused) continue;
+      const r = rectOf(video);
+      if (!visibleRect(r)) continue;
+      const a = r.width * r.height;
+      if (a > area) { area = a; best = video; }
+    }
+    return best;
+  }
+  // 有些播放器在 video 上面盖了一层控件，pointerenter 收不到；用坐标兜底
+  function videoAtPoint(x, y) {
+    if (x < 0 || y < 0) return null;
+    let els = [];
+    try { els = document.elementsFromPoint(x, y); } catch (e) { return null; }
+    for (const el of els) if (el && el.tagName === 'VIDEO' && buttons.has(el)) return el;
+    return null;
+  }
+  function placeActive() {
+    const video = hoverVideo || playingFallback();
+    if (!video) { hideAllButtons(); return; }
+    const btn = buttons.get(video);
+    if (!btn) return;
+    if (!video.isConnected) {
+      btn.remove();
+      buttons.delete(video);
+      if (hoverVideo === video) { hoverVideo = null; hoverRect = null; }
+      return;
+    }
+    const r = (video === hoverVideo && hoverRect) ? hoverRect : rectOf(video);
+    for (const [v, b] of buttons) if (v !== video) b.style.display = 'none';
+    if (!visibleRect(r)) { btn.style.display = 'none'; return; }
+    btn.style.display = 'block';
+    // 手已经放到按钮上：位置钉死，别从手底下跑掉（YouTube 首页的悬停预览会自己动）
+    if (btn.matches(':hover')) return;
+    btn.style.top = Math.round(r.top + 10) + 'px';
+    btn.style.left = Math.round(Math.min(r.right - btn.offsetWidth - 10, innerWidth - btn.offsetWidth - 8)) + 'px';
+  }
+  function scheduleHide() {
+    clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(() => {
+      const v = videoAtPoint(pointer.x, pointer.y);
+      if (v) {
+        if (v !== hoverVideo) { hoverVideo = v; hoverRect = rectOf(v); }
+        placeActive();
+        return;
+      }
+      if (hoverVideo) {
+        const b = buttons.get(hoverVideo);
+        if (b && b.matches(':hover')) return;
+      }
+      hoverVideo = null;
+      hoverRect = null;
+      hideAllButtons();
+    }, 260);
   }
 
   function attach(video) {
@@ -67,19 +215,37 @@
       btn.textContent = '下载当前视频'; btn.classList.remove('__dl_busy');
     }, true);
     (document.body || document.documentElement).appendChild(btn);
+    buttons.set(video, btn);
 
-    function place() {
-      if (!video.isConnected) { btn.remove(); return; }
-      const r = video.getBoundingClientRect();
-      const visible = r.width >= 100 && r.height >= 60 && r.bottom > 0 && r.top < innerHeight;
-      if (!visible) { btn.style.display = 'none'; return; }
-      btn.style.display = 'block';
-      btn.style.top = Math.round(r.top + 10) + 'px';
-      btn.style.left = Math.round(Math.min(r.right - btn.offsetWidth - 10, innerWidth - btn.offsetWidth - 8)) + 'px';
-    }
-    place();
-    setInterval(place, 400);
+    video.addEventListener('pointerenter', () => {
+      hoverVideo = video;
+      // 悬停时先把位置钉住：预览自己放大/移动时不跟着跑
+      hoverRect = rectOf(video);
+      placeActive();
+    }, true);
+    video.addEventListener('pointerleave', scheduleHide, true);
+    btn.addEventListener('pointerenter', () => {
+      hoverVideo = video;
+      if (!hoverRect) hoverRect = rectOf(video);
+      placeActive();
+    }, true);
+    btn.addEventListener('pointerleave', scheduleHide, true);
+    placeActive();
   }
+
+  document.addEventListener('pointermove', (e) => {
+    pointer = { x: e.clientX, y: e.clientY };
+    const now = Date.now();
+    if (now - lastHit < 90) return;
+    lastHit = now;
+    const v = videoAtPoint(e.clientX, e.clientY);
+    if (v) {
+      if (v !== hoverVideo) { hoverVideo = v; hoverRect = rectOf(v); placeActive(); }
+      else if (!hoverRect) hoverRect = rectOf(v);
+    } else {
+      scheduleHide();
+    }
+  }, true);
 
   // 兜底入口：每个页面右下角都有一个「DL」小圆钮
   function cornerBadge() {
@@ -92,23 +258,40 @@
     b.title = '用 FastSave 下载此页视频';
     b.addEventListener('click', async (e) => {
       e.preventDefault(); e.stopPropagation();
-      const v = document.querySelector('video');
+      const v = hoverVideo || playingFallback() || document.querySelector('video');
       await send(v || null);
     }, true);
     (document.body || document.documentElement).appendChild(b);
   }
 
   function scan() {
+    // SPA 换页后把已经移除的 video 和按钮清掉，避免越攒越多
+    for (const [v, b] of [...buttons]) {
+      if (!v.isConnected) {
+        b.remove();
+        buttons.delete(v);
+        if (hoverVideo === v) { hoverVideo = null; hoverRect = null; }
+      }
+    }
     const found = [];
     try { document.querySelectorAll('video').forEach(v => found.push(v)); } catch (e) {}
     shadowRoots.forEach(root => { try { root.querySelectorAll('video').forEach(v => found.push(v)); } catch (e) {} });
     found.forEach(v => attach(v));
     cornerBadge();
+    placeActive();
   }
 
   scan();
-  addEventListener('scroll', scan, true);
-  addEventListener('resize', scan);
+  addEventListener('scroll', () => {
+    if (hoverVideo) hoverRect = rectOf(hoverVideo);
+    placeActive();
+  }, true);
+  addEventListener('resize', () => {
+    if (hoverVideo) hoverRect = rectOf(hoverVideo);
+    placeActive();
+  });
   new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
   setInterval(scan, 1500);
+  // 没悬停时跟“正在播放的最大视频”走（观看页）；悬停时位置已经钉住，不会再追着预览跑
+  setInterval(() => { if (!hoverVideo) placeActive(); }, 400);
 })();

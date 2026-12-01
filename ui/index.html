@@ -16,11 +16,65 @@
         <svg viewBox="0 0 24 24"><path d="M13.2 2.6 5.2 13.8h5.8L9.6 21.4l8.2-11.4h-5.8z"/></svg>
       </div>
       <span class="brand-name">FastSave</span>
-      <span class="ver">v0.4</span>
+      <span class="ver" id="brandVersion">v0.4.0</span>
     </div>
 
     <div class="top-spacer"></div>
 
+    <button class="ghost top-shortcut" id="btnSniff" type="button" aria-controls="viewSniff" aria-pressed="false">
+      资源嗅探 <span id="tabSniff">0</span>
+    </button>
+    <a class="top-shortcut top-repo" id="topRepo" href="https://github.com/logicloop86/FastSave" target="_blank" rel="noopener noreferrer">GitHub</a>
+
+    <details class="top-tools" id="topTools">
+      <summary aria-label="更多功能" title="更多功能"><span aria-hidden="true">⋯</span></summary>
+      <div class="tools-pop">
+        <nav class="side-list" id="sideNav">
+          <button class="side-item active" data-view="all">
+            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v6.2"/><path d="m9.2 11.4 2.8 2.8 2.8-2.8"/></svg></i>
+            <span>下载</span><em id="cntAll">0</em>
+          </button>
+          <button class="side-item" data-view="done">
+            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M5.2 9.6a7.4 7.4 0 1 1 2 5.6"/><path d="M4.6 5v4.6h4.6"/><path d="M12 9.4v3l2.2 1.3"/></svg></i>
+            <span>已完成</span><em id="cntDone">0</em>
+          </button>
+          <button class="side-item" data-page="sniff">
+            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.6"/><circle cx="12" cy="12" r="1.6"/><path d="M12 12 17.4 6.6"/></svg></i>
+            <span>嗅探资源</span><em id="cntSniff">0</em>
+          </button>
+          <button class="side-item" data-page="trash">
+            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M4.6 6.9h14.8"/><path d="M9 6.9V5.3h6v1.6"/><path d="M6.5 6.9l.9 12.1c0 .8.7 1.4 1.5 1.4h6.4c.8 0 1.5-.6 1.5-1.4l.9-12.1"/></svg></i>
+            <span>回收站</span><em id="cntTrash">0</em>
+          </button>
+        </nav>
+        <div class="kind-list" id="kindList">
+          <button class="kind-item" data-kind="video">
+            <i class="kicon video"><svg viewBox="0 0 24 24"><rect x="3.6" y="6" width="16.8" height="12" rx="3"/><path d="m10.2 9.6 4.4 2.4-4.4 2.4z"/></svg></i>
+            <span>视频</span><em id="cntVideo">0</em>
+          </button>
+          <button class="kind-item" data-kind="audio">
+            <i class="kicon audio"><svg viewBox="0 0 24 24"><path d="M4.8 12h1.2M8.8 8.6v6.8M12 6.4v11.2M15.2 8.6v6.8M19 10.4v3.2"/></svg></i>
+            <span>音频</span><em id="cntAudio">0</em>
+          </button>
+          <button class="kind-item" data-kind="doc">
+            <i class="kicon doc"><svg viewBox="0 0 24 24"><path d="M6.6 3.8h7l3.4 3.4v13H6.6z"/><path d="M13.2 3.9v3.5h3.5"/></svg></i>
+            <span>文件</span><em id="cntDoc">0</em>
+          </button>
+        </div>
+        <div class="tools-batch">
+          <button class="btn-run" id="btnResumeAll" title="暂时没有可继续的任务" data-tip="暂时没有可继续的任务" disabled>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部开始
+          </button>
+          <button class="ghost" id="btnPauseAll" title="没有正在下载的任务" data-tip="没有正在下载的任务" disabled>
+            <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".9"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".9"/></svg>全部暂停
+          </button>
+          <button class="ghost danger-ghost" id="btnClearDone" title="还没有已完成的记录" data-tip="还没有已完成的记录" disabled>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>清空
+          </button>
+        </div>
+        <button class="pref-row" data-open="setModal">偏好设置</button>
+      </div>
+    </details>
     <button class="icon-btn top-ico" id="btnClip2" title="剪贴板历史" data-tip="剪贴板历史">
       <svg viewBox="0 0 24 24" class="ico"><rect x="5.2" y="3.8" width="13.6" height="16.6" rx="2.8"/><path d="M9.2 3.8V2.9a1 1 0 0 1 1-1h3.6a1 1 0 0 1 1 1v0.9"/><path d="M8.6 8.8h6.8M8.6 12.2h6.8M8.6 15.6h4.2"/></svg>
     </button>
@@ -42,85 +96,11 @@
   <main class="shell">
 
     <!-- ================= 左侧栏 ================= -->
-    <aside class="sidebar">
-      <div class="side-block">
-        <div class="side-label">核心功能</div>
-        <nav class="side-list" id="sideNav">
-          <button class="side-item active" data-view="all">
-            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.6v6.2"/><path d="m9.2 11.4 2.8 2.8 2.8-2.8"/></svg></i>
-            <span>下载与嗅探</span><em id="cntAll">0</em>
-          </button>
-          <button class="side-item" data-view="done">
-            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M5.2 9.6a7.4 7.4 0 1 1 2 5.6"/><path d="M4.6 5v4.6h4.6"/><path d="M12 9.4v3l2.2 1.3"/></svg></i>
-            <span>任务归档</span><em id="cntDone">0</em>
-          </button>
-          <button class="side-item" data-page="sniff">
-            <i class="nicon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.6"/><circle cx="12" cy="12" r="1.6"/><path d="M12 12 17.4 6.6"/></svg></i>
-            <span>资源嗅探</span><em id="cntSniff">0</em>
-          </button>
-          <button class="side-item" data-page="trash">
-            <i class="nicon"><svg viewBox="0 0 24 24"><path d="M4.6 6.9h14.8"/><path d="M9 6.9V5.3h6v1.6"/><path d="M6.5 6.9l.9 12.1c0 .8.7 1.4 1.5 1.4h6.4c.8 0 1.5-.6 1.5-1.4l.9-12.1"/></svg></i>
-            <span>回收站</span><em id="cntTrash">0</em>
-          </button>
-        </nav>
-      </div>
-
-      <div class="side-block">
-        <div class="side-label">资源分类</div>
-        <div class="kind-list" id="kindList">
-          <button class="kind-item" data-kind="video">
-            <i class="kicon video"><svg viewBox="0 0 24 24"><rect x="3.6" y="6" width="16.8" height="12" rx="3"/><path d="m10.2 9.6 4.4 2.4-4.4 2.4z"/></svg></i>
-            <span>视频与流媒体</span><em id="cntVideo">0</em>
-          </button>
-          <button class="kind-item" data-kind="audio">
-            <i class="kicon audio"><svg viewBox="0 0 24 24"><path d="M4.8 12h1.2M8.8 8.6v6.8M12 6.4v11.2M15.2 8.6v6.8M19 10.4v3.2"/></svg></i>
-            <span>音乐与无损音频</span><em id="cntAudio">0</em>
-          </button>
-          <button class="kind-item" data-kind="doc">
-            <i class="kicon doc"><svg viewBox="0 0 24 24"><path d="M6.6 3.8h7l3.4 3.4v13H6.6z"/><path d="M13.2 3.9v3.5h3.5"/></svg></i>
-            <span>文档与压缩包</span><em id="cntDoc">0</em>
-          </button>
-        </div>
-      </div>
-
-      <div class="side-foot">
-        <div class="storage-card">
-          <div class="storage-head"><span><svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="6.4" rx="7" ry="2.6"/><path d="M5 6.4v11.2c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6.4"/><path d="M5 12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6"/></svg>本地存储</span><b id="diskPct">--%</b></div>
-          <div class="storage-bar"><i id="diskBar"></i></div>
-          <div class="storage-foot"><span>已用 <b id="diskUsed">--</b></span><span>共 <b id="diskTotal">--</b></span></div>
-        </div>
-        <button class="pref-row" data-open="setModal">
-          <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M12 3.6v2.4M12 18v2.4M4.8 7.8l2 1.2M17.2 15l2 1.2M4.8 16.2l2-1.2M17.2 9l2-1.2"/></svg>
-          偏好设置
-          <span class="ver" id="verBadge">v0.4</span>
-        </button>
-      </div>
-    </aside>
-
     <!-- ================= 工作区 ================= -->
     <section class="workspace">
 
       <!-- ---- 队列页 ---- -->
       <div class="view" id="viewQueue">
-
-      <div class="page-head">
-        <div class="ph-left">
-          <h1 id="pageTitle">嗅探与下载</h1>
-          <span class="qc-count" id="qCount">0 个运行中</span>
-          <span class="engine-pill" id="enginePill"><i></i><b>引擎已激活</b></span>
-        </div>
-        <div class="ph-right">
-          <button class="btn-run" id="btnResumeAll" title="暂时没有可继续的任务" data-tip="暂时没有可继续的任务" disabled>
-            <svg viewBox="0 0 24 24" class="ico"><path d="M7.6 5.4v13.2L18.8 12z"/></svg>全部开始
-          </button>
-          <button class="ghost" id="btnPauseAll" title="没有正在下载的任务" data-tip="没有正在下载的任务" disabled>
-            <svg viewBox="0 0 24 24" class="ico"><rect x="7.2" y="5.6" width="3" height="12.8" rx=".9"/><rect x="13.8" y="5.6" width="3" height="12.8" rx=".9"/></svg>全部暂停
-          </button>
-          <button class="ghost danger-ghost" id="btnClearDone" title="还没有已完成的记录" data-tip="还没有已完成的记录" disabled>
-            <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h16"/><path d="M9.2 7V5.2h5.6V7"/><path d="M6.6 7l.9 12.2h9l.9-12.2"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/></svg>清空
-          </button>
-        </div>
-      </div>
 
       <!-- ============ 投放区 ============ -->
       <section class="dropcard" id="urlRow">
@@ -139,16 +119,22 @@
         </div>
 
         <!-- 解析结果 -->
-        <section class="analysis hidden" id="analysis">
+        <section class="analysis hidden" id="analysis" aria-labelledby="anHeading">
           <div class="an-head">
-            <div class="an-title"><span class="an-badge">嗅探命中</span><b id="anName"></b></div>
-            <div class="an-note" id="anNote"></div>
+            <div class="an-title"><h2 id="anHeading" tabindex="-1">下载选项</h2><b id="anName"></b></div>
+            <button type="button" class="ghost an-close" id="btnCloseAnalysis">关闭</button>
           </div>
-          <div class="an-body">
-            <div class="q-list" id="qList"></div>
-            <button class="start" id="btnStart">
-              <svg viewBox="0 0 24 24" class="ico"><path d="M12 4.6v9.2M8.2 10.6 12 14.4l3.8-3.8"/><path d="M5 18.4h14"/></svg>添加并启动
-            </button>
+          <div class="an-note" id="anNote" role="status"></div>
+          <div class="an-body" id="anOptions">
+            <div class="q-list" id="qList" role="group" aria-label="清晰度与格式"></div>
+            <div class="an-footer">
+              <label id="videoConnections" class="an-connections hidden" for="videoConnectionLimit">本次连接数
+                <select id="videoConnectionLimit"><option value="">跟随全局设置</option></select>
+              </label>
+              <button type="button" class="start" id="btnStart">
+                <svg viewBox="0 0 24 24" class="ico"><path d="M12 4.6v9.2M8.2 10.6 12 14.4l3.8-3.8"/><path d="M5 18.4h14"/></svg>开始下载
+              </button>
+            </div>
           </div>
         </section>
       </section>
@@ -163,7 +149,7 @@
           </div>
           <div class="q-filter">
             <svg viewBox="0 0 24 24" class="ico"><circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.4 15.4 20 20"/></svg>
-            <input id="globalSearch" type="text" spellcheck="false" autocomplete="off" placeholder="筛选任务名或链接" />
+            <input id="globalSearch" type="text" spellcheck="false" autocomplete="off" placeholder="搜索任务" aria-label="搜索任务" />
             <kbd class="kbd">⌘K</kbd>
           </div>
         </div>
@@ -235,18 +221,13 @@
 
       <!-- ================= 状态栏 ================= -->
       <footer class="statusbar">
-        <div class="st-group">
-          <span class="st-item live"><i class="live-dot"></i>引擎运行中</span>
-          <span class="st-sep"></span>
-          <span class="st-item">下行 <b id="statDown">0 B/s</b></span>
-          <span class="st-sep"></span>
-          <span class="st-item" title="活跃分片 / 每任务分片数">分片 <b id="statThreads">0</b>/<b id="segCount">8</b></span>
-        </div>
+        <span class="st-item speed-status hidden" id="speedStatus">↓ <b id="statDown">0 B/s</b></span>
         <div class="st-group st-path">
-          <button class="st-item st-dir" id="btnChangeDir" title="点击修改下载目录">
+          <button class="st-item st-dir" id="btnChangeDir" title="更改下载目录">
             <svg viewBox="0 0 24 24" class="ico"><path d="M4.8 6.4h6l1.8 2h6.6v9.2H4.8z"/></svg>
-            <b id="statDisk">--</b><span class="st-free">（<b id="statFree">--</b> 可用）</span>
+            <b id="statDisk">--</b>
           </button>
+          <span class="st-free hidden" id="diskFreeStatus" title="当前下载目录所在磁盘的可用空间">可用 <b id="statFree">--</b></span>
         </div>
       </footer>
     </section>
@@ -278,7 +259,7 @@
             <div class="r"><input class="num" id="setConcurrency" type="number" min="1" max="8" /></div>
           </div>
           <div class="set-row">
-            <div class="lab"><b>每任务连接数</b><span class="hint">一个文件同时开几条连接，也等于切几段；最少 2 条，越高越快也越费源站</span></div>
+            <div class="lab"><b>每任务连接数</b><span class="hint">直链连接数及网页视频分片并发上限（2–16），实际并发取决于片数和源站</span></div>
             <div class="r"><input class="num" id="setThreads" type="number" min="2" max="16" /></div>
           </div>
           <div class="set-row">
@@ -353,6 +334,14 @@
             <div class="r"><button class="ghost sm" id="btnRepo">GitHub</button><button class="ghost sm" id="btnIssue">提 Issue</button></div>
           </div>
           <div class="upd-box hidden" id="updBox"></div>
+          <details class="upd-box">
+            <summary class="upd-sec">更新记录</summary>
+            <ul class="upd-notes">
+              <li>视频分片进度格显示固定一组分片的累计进度，下载音频时保留已完成的视频进度。</li>
+              <li>主界面顶栏显示资源嗅探入口、当前版本和 GitHub 链接。浏览器扩展会把识别到的媒体报告给桌面端。</li>
+              <li>YouTube 下载显示的并发路数是同时下载分片的上限。同一个 CDN 节点可以服务多路请求，提速幅度需用同一视频实测。</li>
+            </ul>
+          </details>
         </section>
 
       </div>
@@ -367,8 +356,15 @@
     <div class="dir-nav">
       <button class="ghost sm" id="btnDirUp">上一级</button>
       <div class="dir-crumbs" id="dirCrumbs"></div>
+      <button type="button" class="ghost sm" id="btnNewFolder">新建文件夹</button>
     </div>
     <div class="dir-chips" id="dirChips"></div>
+    <form class="dir-create hidden" id="folderForm">
+      <input id="folderName" type="text" aria-label="文件夹名称" placeholder="文件夹名称" autocomplete="off" />
+      <button class="ghost sm" type="button" id="btnCancelFolder">取消</button>
+      <button class="btn-primary" id="btnCreateFolder" type="submit">创建</button>
+      <small class="dir-create-error" id="folderError" role="alert"></small>
+    </form>
     <div class="dir-list" id="dirList"></div>
     <div class="modal-foot">
       <span class="dir-path mono" id="dirPath">--</span>
