@@ -3978,7 +3978,7 @@ mod resume_tests {
     fn serve_stream(mut s: std::net::TcpStream, data: Arc<Vec<u8>>, sent: Arc<AtomicU64>) {
         let mut head = Vec::new();
         let mut b = [0u8; 1];
-        while s.read(&mut b).is_ok() {
+        while matches!(s.read(&mut b), Ok(1)) {
             head.push(b[0]);
             if head.ends_with(b"\r\n\r\n") {
                 break;
@@ -4048,7 +4048,7 @@ mod resume_tests {
     #[test]
     fn pause_then_resume_keeps_progress() {
         let dir = std::env::temp_dir().join(format!("fs-resume-{}", rand_id("t")));
-        let _ = fs::create_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create resume test directory");
         let size = 8 * 1024 * 1024usize;
         let mut buf = vec![0u8; size];
         for (i, x) in buf.iter_mut().enumerate() {
@@ -4111,10 +4111,18 @@ mod resume_tests {
             ctl.paused.store(false, Ordering::SeqCst);
             ctl.running.store(true, Ordering::SeqCst);
             let h = tokio::spawn(run_task(engine.clone(), "t-resume".into(), ctl.clone()));
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while engine.tasks.lock().unwrap()[0].done < 256 * 1024 {
+                    assert!(!h.is_finished(), "download stopped before reaching the pause point");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("download did not reach the pause point");
             ctl.paused.store(true, Ordering::SeqCst);
-            let _ = h.await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while engine.tasks.lock().unwrap()[0].segments.iter().any(|part| part.status == "active") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("download did not pause");
 
             let done1 = engine.tasks.lock().unwrap()[0].done;
             assert!(done1 > 0, "暂停时应有进度，实际 {done1}");
@@ -4122,8 +4130,8 @@ mod resume_tests {
 
             // 继续：必须从 done 偏移续传，而不是从 0 重来
             ctl.paused.store(false, Ordering::SeqCst);
-            ctl.running.store(true, Ordering::SeqCst);
-            let _ = tokio::spawn(run_task(engine.clone(), "t-resume".into(), ctl.clone())).await;
+            tokio::time::timeout(Duration::from_secs(15), h).await
+                .expect("resumed download did not finish").unwrap();
         });
 
         let out = fs::read(dir.join("out.bin")).unwrap();
