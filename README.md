@@ -22,7 +22,7 @@
 | Windows 10 / 11（x64） | `FastSave_0.4.1_x64-setup.exe`（NSIS） | ≈ 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
 | macOS（Apple Silicon / Intel） | `FastSave_0.4.1_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，将 FastSave 拖进「应用程序」 |
 
-Windows 覆盖安装前请从系统托盘退出 FastSave，然后在安装向导中保留原安装范围与目录。Installer 会在写入前检查目录权限，并在覆盖时提示确认。
+Windows 覆盖安装前请从系统托盘退出 FastSave，然后在安装向导中保留原安装范围与目录。安装程序会在写入前检查目录权限，并在覆盖时提示确认。
 
 安装包本体不含 aria2c / yt-dlp / ffmpeg 三个外部内核（体积小、也方便单独升级）。首次使用视频站点或磁力前，把这三个 exe 放进：
 

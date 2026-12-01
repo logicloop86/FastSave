@@ -4024,7 +4024,12 @@ mod resume_tests {
             client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
             tasks: Mutex::new(vec![task]),
             sniff: Mutex::new(Vec::new()),
-            settings: Mutex::new(Settings { dir: dir.to_string_lossy().to_string(), concurrency: 2, limit: 0.0, threads: 2 }),
+            settings: Mutex::new(Settings {
+                dir: dir.to_string_lossy().to_string(),
+                concurrency: 2,
+                threads: 2,
+                ..Settings::default()
+            }),
             aria: Mutex::new(None),
             ytdlp_pids: Mutex::new(HashMap::new()),
             ytdlp_tries: Mutex::new(HashMap::new()),
@@ -4035,6 +4040,8 @@ mod resume_tests {
             permits: Mutex::new(Arc::new(tokio::sync::Semaphore::new(2))),
             limiter: Arc::new(Limiter::new()),
             last_save: Mutex::new(None),
+            pending_links: Mutex::new(Vec::new()),
+            drag_origin: Mutex::new(None),
         })
     }
 
