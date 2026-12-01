@@ -1,5 +1,7 @@
 # FastSave
 
+**简体中文** ｜ [English](README.en.md)
+
 <p align="center"><img src="src-tauri/icons/icon.png" width="120" alt="FastSave"></p>
 
 [![Release](https://img.shields.io/github/v/release/logicloop86/FastSave?label=version&color=2f6fed)](https://github.com/logicloop86/FastSave/releases)
@@ -13,6 +15,42 @@
 它把三件事放进同一个窗口：**直链多线程分片下载**、**视频站点解析下载**、**浏览器资源嗅探**。界面是一张单页工作台——顶栏管版本、嗅探入口、GitHub 与窗口操作，主区是「粘贴链接 → 下载选项 → 活动队列」，底部状态栏显示下载目录与磁盘剩余空间。
 
 源码与问题反馈：[github.com/logicloop86/FastSave](https://github.com/logicloop86/FastSave) · [Releases](https://github.com/logicloop86/FastSave/releases) · [Issues](https://github.com/logicloop86/FastSave/issues)
+
+---
+
+## 截图
+
+<p align="center"><img src="docs/main.png" alt="FastSave 主界面：单页工作台、分片进度条与任务队列" width="100%"></p>
+
+<p align="center"><em>主界面：一条暂停中的视频任务保留 8 格分片进度与已下字节，排队中的 ISO 与已完成任务在同一队列里。</em></p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/settings.png" alt="下载设置：目录、同时下载数、每任务连接数、全局限速"></td>
+<td width="50%"><img src="docs/tray.png" alt="后台与托盘：关窗继续下载、开机自启、磁力接管"></td>
+</tr>
+<tr>
+<td align="center"><em>下载设置：目录、并发、连接数与全局限速，改完立即生效</em></td>
+<td align="center"><em>后台与托盘：关窗继续下载、开机自启、<code>magnet:</code> 接管</em></td>
+</tr>
+</table>
+
+> 截图取自 0.4.1 实机界面，示例任务均为演示数据。
+
+---
+
+## 特色功能
+
+- **一个窗口做完所有事**：粘贴链接即解析，确认下载选项后入队；队列、搜索、分类筛选、回收站和设置都在同一页，没有多级跳转。
+- **分片 1:1，同起同落**：片数 = 连接数（2–16，默认 8）。120 MB 文件配 8 条连接就是 8 片 × 15 MB，八段同时起跑同时收尾，不会「前八片先跑、后八片排队」。
+- **三条通道自动选路**：支持 Range 的直链走 Rust 原生分片；磁力 / BT / 探测失败交给内置 aria2；视频站点交给 yt-dlp。前端只看到一个任务，通道由后端决定。
+- **分片级断点续传**：每片按已写入字节续传，暂停再恢复不会重拉整段；应用重启后未完成任务自动置为暂停，点继续接着下。
+- **失败自己爬起来**：单分片 0.6 秒起翻倍退避（封顶 10 秒、最多 200 次），整轮全挂再来两轮，卡片直接写「第 N 次中断，X 秒后自动重连」。
+- **浏览器里的资源也能接**：Chrome 扩展把页面媒体地址 POST 到本地嗅探服务，按 URL 去重；「只提醒 / 先入队 / 直接开始」三种模式，只对 mp4、mkv、mp3、zip、iso 这类明确文件自动接手，`m3u8` / `m4s` / `ts` 分片永远只进列表。
+- **关掉窗口也在下**：默认收进系统托盘继续跑，可选最小化也收起、开机自启、启动即隐藏；还能接管 `magnet:` 链接、单实例转发、`fastsave://` 协议拉起。
+- **内核按需放置，缺了不崩**：aria2c / yt-dlp / ffmpeg 不进安装包，运行时按「bin 目录 → 随包 resources → PATH」查找，缺哪个就降级哪个，直链分片始终可用。
+- **Windows 与 macOS 同一套体验**：Windows 自绘无边框标题栏，macOS 用系统红绿灯；`Ctrl+K` / `⌘K` 都能直接聚焦搜索。
+- **版本与更新内建**：顶栏显示真实版本号，「关于」页读 GitHub Releases 检查更新，有新版本时徽标直接变「有新版本」。
 
 ---
 
@@ -58,6 +96,8 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ## 目录
 
+- [截图](#截图)
+- [特色功能](#特色功能)
 - [功能](#功能)
 - [下载引擎：三条通道](#下载引擎三条通道)
 - [界面结构](#界面结构)
@@ -81,7 +121,7 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ### 下载
 
-- **多线程 Range 分片**：先 `HEAD` 探 `Content-Length` 与 `Accept-Ranges`（拿不到就补一次 `Range: bytes=0-0`），再按「片数 = 连接数」切分。连接数 2–16，默认 8；所有分片同时起跑、同时收尾，不会出现「前八片先跑、后八片排队」。
+- **多线程 Range 分片**：先 `HEAD` 探 `Content-Length` 与 `Accept-Ranges`（拿不到就补一次 `Range: bytes=0-0`），再按「片数 = 连接数」切分。连接数 2–16，默认 8；所有分片同时起跑、同时收尾。
 - **断点续传**：每个分片按已写入的字节续传。暂停后恢复不会重拉整段；应用重启后未完成的分片任务会置为暂停，点继续接着下。
 - **失败自动重连**：单个分片失败按 0.6 秒起翻倍退避（封顶 10 秒，最多 200 次）；整轮分片全挂时任务级退避 3 秒 / 5 秒再来两轮；yt-dlp 任务自动重来两次（3 秒 / 5 秒）。卡片会写「第 N 次中断，X 秒后自动重连」或「X 秒后重试 · 原因」。
 - **同链接去重**：队列里已有且未删除、未出错的同一 URL 不会重复建任务。
@@ -215,11 +255,12 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ```
 .
-├── README.md
+├── README.md                     # 中文说明
+├── README.en.md                  # English README
 ├── LICENSE
 ├── .gitignore
 ├── package.json                  # 只用于 tauri CLI（npm run dev / build）
-├── docs/                         # 历史界面截图
+├── docs/                         # README 使用的界面截图
 ├── .github/workflows/release.yml # 打标签时双平台打包 + 安装校验
 ├── extension/                    # Chrome MV3 嗅探扩展（加载已解压即可）
 │   ├── manifest.json
@@ -477,7 +518,7 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 - **失败自动重连**：yt-dlp 任务 2 次退避重连、fast 任务整轮重来 2 轮，卡片显示原因。
 - **YouTube 缺 JS 运行时自动补装**：Windows 自动探测 deno / node，缺则后台下载 deno 到 bin 并显式传 `--js-runtimes`。
 - **Chrome 扩展改名 FastSave（0.2.x）**：`/grab` 优先真实媒体地址，扩展认 `content-type` 与 `type=media`，ts / m4s 分片不记。
-- **分片条去文字**：每块只做红→绿渐变色块与扫光动画，不显示编号和百分比。
+- **分片进度格改版**：每个格子显示所负责分片组的累计百分比（100% / 99% / 50% / 0%），完成格保持绿色，未完成格按进度填充。
 
 ### v0.3.x 及更早
 
