@@ -122,7 +122,7 @@ async function grab(msg) {
     title: (msg.title || '').slice(0, 500),
     prefer: msg.prefer === 'src' ? 'src' : '',
   });
-  const deadline = Date.now() + (msg.waitForApp ? 20000 : 0);
+  const deadline = Date.now() + ((msg.waitForApp || msg.launch) ? 20000 : 1500);
   let triedLaunch = false;
   while (true) {
     try {
@@ -131,19 +131,21 @@ async function grab(msg) {
         headers: { 'Content-Type': 'application/json' },
         body,
       });
-      return await res.json();
+      const data = await res.json();
+      if (data && data.ok) return data;
+      if (Date.now() >= deadline) return data;
     } catch (error) {
-      // 右键菜单发生在 service worker 里，没有页面可以跳 fastsave://。
-      // 协议本身会把链接交给已运行的实例，或把主程序拉起来，所以这里不再补一次 POST。
+      // 右键菜单和浏览器下载发生在 service worker 里，没有页面可以点 fastsave://。
+      // 拉起协议之后继续等主程序起来，再把同一条地址补交给它。
       if (msg.launch && !triedLaunch) {
         triedLaunch = true;
-        if (await openProtocol(msg)) return { ok: true };
+        await openProtocol(msg);
       }
       if (Date.now() >= deadline) {
         return { ok: false, error: '连不上 FastSave，请确认程序已安装并允许浏览器打开它' };
       }
-      await new Promise(resolve => setTimeout(resolve, 500));
     }
+    await new Promise(resolve => setTimeout(resolve, 400));
   }
 }
 
@@ -222,47 +224,66 @@ function youtubePage(page) {
 function menuTarget(info, tab) {
   const page = info.pageUrl || (tab && tab.url) || '';
   const title = (tab && tab.title) || '';
-  if (info.menuItemId === 'fastsave-link') {
+  const id = info.menuItemId === 'fastsave-root' ? menuIdFor(info) : info.menuItemId;
+  if (id === 'fastsave-link') {
     if (/^magnet:\?/i.test(info.linkUrl || '') || usableHttp(info.linkUrl)) {
       return { pageUrl: page, src: info.linkUrl, title, prefer: 'src' };
     }
     return null;
   }
-  if (info.menuItemId === 'fastsave-image') {
+  if (id === 'fastsave-image') {
     if (!usableHttp(info.srcUrl)) return null;
     return { pageUrl: page, src: info.srcUrl, title, prefer: 'src' };
   }
-  if (info.menuItemId === 'fastsave-media') {
+  if (id === 'fastsave-media') {
     if (youtubePage(page) && usableHttp(page)) return { pageUrl: page, src: '', title };
     if (usableHttp(info.srcUrl)) return { pageUrl: page, src: info.srcUrl, title, prefer: 'src' };
     if (usableHttp(page)) return { pageUrl: page, src: '', title };
     return null;
   }
-  if (info.menuItemId === 'fastsave-selection') {
+  if (id === 'fastsave-selection') {
     const picked = urlFromSelection(info.selectionText);
     if (!picked) return null;
     return { pageUrl: page, src: picked, title, prefer: 'src' };
   }
-  if (info.menuItemId === 'fastsave-page' && usableHttp(page)) {
+  if (id === 'fastsave-page' && usableHttp(page)) {
     return { pageUrl: page, src: '', title };
   }
   return null;
 }
 
-const MENU_TITLE = '使用 FastSave 下载';
-let menuChain = Promise.resolve();
+function menuIdFor(info) {
+  if (/^magnet:\?/i.test(info.linkUrl || '') || usableHttp(info.linkUrl)) return 'fastsave-link';
+  if (info.mediaType === 'image' && usableHttp(info.srcUrl)) return 'fastsave-image';
+  if (info.mediaType === 'video' || info.mediaType === 'audio') return 'fastsave-media';
+  if (urlFromSelection(info.selectionText)) return 'fastsave-selection';
+  if (usableHttp(info.pageUrl)) return 'fastsave-page';
+  return '';
+}
+
+const MENU_CONTEXTS = ['page', 'link', 'selection', 'image', 'video', 'audio'];
+const MENU_ITEMS = [
+  { id: 'fastsave-root', title: '使用 FastSave 下载', contexts: MENU_CONTEXTS },
+  { id: 'fastsave-link', parentId: 'fastsave-root', title: '下载链接', contexts: ['link'] },
+  { id: 'fastsave-media', parentId: 'fastsave-root', title: '下载媒体', contexts: ['video', 'audio'] },
+  { id: 'fastsave-image', parentId: 'fastsave-root', title: '下载图片', contexts: ['image'] },
+  { id: 'fastsave-selection', parentId: 'fastsave-root', title: '下载选中链接', contexts: ['selection'] },
+  { id: 'fastsave-page', parentId: 'fastsave-root', title: '下载此页', contexts: MENU_CONTEXTS },
+];
+
+function createMenus() {
+  const pages = ['http://*/*', 'https://*/*'];
+  const [root, ...children] = MENU_ITEMS;
+  chrome.contextMenus.create({ ...root, documentUrlPatterns: pages }, () => {
+    void chrome.runtime.lastError;
+    for (const item of children) {
+      chrome.contextMenus.create({ ...item, documentUrlPatterns: pages }, () => void chrome.runtime.lastError);
+    }
+  });
+}
 
 function installMenus() {
-  menuChain = menuChain.then(async () => {
-    await chrome.contextMenus.removeAll();
-    const pages = ['http://*/*', 'https://*/*'];
-    chrome.contextMenus.create({ id: 'fastsave-link', title: '使用 FastSave 下载链接', contexts: ['link'], documentUrlPatterns: pages });
-    chrome.contextMenus.create({ id: 'fastsave-media', title: '使用 FastSave 下载媒体', contexts: ['video', 'audio'], documentUrlPatterns: pages });
-    chrome.contextMenus.create({ id: 'fastsave-image', title: '使用 FastSave 下载图片', contexts: ['image'], documentUrlPatterns: pages });
-    chrome.contextMenus.create({ id: 'fastsave-selection', title: '使用 FastSave 下载选中链接', contexts: ['selection'], documentUrlPatterns: pages });
-    chrome.contextMenus.create({ id: 'fastsave-page', title: MENU_TITLE + '此页', contexts: ['page'], documentUrlPatterns: pages });
-  }).catch(() => {});
-  return menuChain;
+  chrome.contextMenus.removeAll(() => createMenus());
 }
 
 function onMenuClick(info, tab) {
@@ -294,19 +315,17 @@ async function onBrowserDownload(item) {
     }
     const url = item.finalUrl || item.url || '';
     if (!usableHttp(url)) return;
-    // 右键或点击已经交给 FastSave 的，把浏览器里刚冒出来的那一份取消掉。
-    if (downloadClaimed(item.url) || downloadClaimed(item.finalUrl)) {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-      return;
-    }
-    if (leaveInBrowser(item)) return;
+    // 点击时已经交给 FastSave 的，等主程序确认收到后再取消浏览器里的那一份。
+    const claimed = downloadClaimed(item.url) || downloadClaimed(item.finalUrl);
+    if (!claimed && leaveInBrowser(item)) return;
     const name = String(item.filename || '').split(/[\\/]/).pop();
     const result = await grab({
       pageUrl: item.referrer || '',
       src: url,
       title: name || '',
       prefer: 'src',
+      launch: !claimed,
+      waitForApp: true,
     });
     if (!result || !result.ok) return;
     await chrome.downloads.cancel(item.id);
@@ -314,8 +333,10 @@ async function onBrowserDownload(item) {
   } catch (e) {}
 }
 
-installMenus();
+// 安装或更新时整表重建。平时服务工作者被唤醒不要 removeAll：
+// 右键菜单画出来之前会被清掉，页面上就看不到 FastSave。
 chrome.runtime.onInstalled.addListener(installMenus);
+createMenus();
 chrome.contextMenus.onClicked.addListener(onMenuClick);
 if (chrome.downloads && chrome.downloads.onCreated) {
   chrome.downloads.onCreated.addListener(onBrowserDownload);

@@ -91,9 +91,29 @@
     } catch (e) { return null; }
   }
 
+  function protocolUrl(target) {
+    if (!target) return 'fastsave://open';
+    const query = new URLSearchParams({
+      pageUrl: target.pageUrl || '',
+      src: target.src || '',
+      title: (target.title || '').slice(0, 500),
+      prefer: target.prefer === 'src' ? 'src' : '',
+    });
+    return 'fastsave://grab?' + query.toString();
+  }
+
+  // 必须在这次点击里用真实的 <a> 触发。location.assign 走的是扩展隔离环境，
+  // Chrome 会把它当成没有用户手势的外链协议，FastSave 经常根本不会被拉起来。
   function launchApp(target) {
-    const query = target ? '?' + new URLSearchParams(target).toString() : '';
-    location.assign('fastsave://' + (target ? 'grab' : 'open') + query);
+    const url = protocolUrl(target);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noreferrer';
+    anchor.style.display = 'none';
+    (document.documentElement || document.body).appendChild(anchor);
+    anchor.click();
+    anchor.remove();
   }
 
   async function send(video) {
@@ -114,7 +134,8 @@
         // 在原始点击事件内请求打开协议，保留浏览器所需的用户手势。
         launchApp(pageFirst || source ? target : null);
         if (pageFirst || source) {
-          toast('已请求打开 FastSave 并解析当前视频');
+          chrome.runtime.sendMessage({ type: 'grab', ...target }).catch(() => {});
+          toast('已交给 FastSave');
           return;
         }
       }
@@ -200,28 +221,30 @@
   async function handoff(target) {
     if (!target.src || recentlyHanded(target.src)) return;
     chrome.runtime.sendMessage({ type: 'claim-download', url: target.src }).catch(() => {});
-    if (onWindows()) {
-      launchApp(target);
-      toast('已交给 FastSave 下载');
-      return;
-    }
+    const windows = onWindows();
+    // Windows 必须在这次点击里拉起协议，软件没开时才会跳出来。
+    // 后台再把同一条地址交给已经在跑的程序；协议被浏览器拦住时，这条仍然有效。
+    if (windows) launchApp(target);
     try {
-      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target });
+      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target, launch: !windows });
       if (result && result.ok) toast('已交给 FastSave 下载');
+      else if (windows) toast('已请求打开 FastSave。若没有弹出，请在浏览器提示里允许打开 FastSave');
       else {
         chrome.runtime.sendMessage({ type: 'release-download', url: target.src }).catch(() => {});
         toast((result && result.error) || '连不上 FastSave，改由浏览器下载');
         location.assign(target.src);
       }
     } catch (e) {
-      chrome.runtime.sendMessage({ type: 'release-download', url: target.src }).catch(() => {});
-      toast('连不上 FastSave，改由浏览器下载');
-      location.assign(target.src);
+      if (windows) toast('已请求打开 FastSave。若没有弹出，请在浏览器提示里允许打开 FastSave');
+      else {
+        chrome.runtime.sendMessage({ type: 'release-download', url: target.src }).catch(() => {});
+        toast('连不上 FastSave，改由浏览器下载');
+        location.assign(target.src);
+      }
     }
   }
 
   function onDownloadClick(event) {
-    if (event.defaultPrevented) return;
     const anchor = linkNodeFrom(event);
     if (!anchor || !isDownloadHref(anchor.href, anchor)) return;
     // Alt 按住再点：这次留给浏览器自己下，算作一个出口。

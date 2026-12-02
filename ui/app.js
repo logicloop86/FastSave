@@ -680,9 +680,15 @@ function demoAnalyze(u) {
 }
 
 /* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起 / 浏览器扩展）统一在这里落地 */
+const recentExternal = new Map();
 function handleExternal(url, autoStart) {
   const u = (url || '').trim();
   if (!u) return;
+  const now = Date.now();
+  for (const [key, at] of recentExternal) if (now - at > 8000) recentExternal.delete(key);
+  // 点击会同时走协议和本地端口，几秒内的同一条链接只处理一次。
+  if (recentExternal.has(u) && now - recentExternal.get(u) < 4000) return;
+  recentExternal.set(u, now);
   if (parsing || adding || state.analysis?.source === 'ytdlp') {
     state.pendingExternal.push({ url: u, autoStart });
     return;
@@ -728,7 +734,8 @@ async function analyze(autoStart = true) {
     state.sel = 0;
     document.getElementById('videoConnectionLimit').value = '';
     renderAnalysis();
-    if (TAURI && autoStart === true && a?.ok && a.directDownload) {
+    const fileLike = a?.directDownload || a?.source === 'aria' || u.startsWith('magnet:');
+    if (TAURI && autoStart === true && a?.ok && fileLike && !(a.qualities && a.qualities.length)) {
       await startDownload();
     } else if (a?.source === 'ytdlp') {
       (document.querySelector('#qList .q-card') || document.getElementById('btnStart')).focus();

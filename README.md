@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-与-macos-兼容性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.3**。
+一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.4**。
 
 它把三件事放进同一个窗口：**直链多线程分片下载**、**视频站点解析下载**、**浏览器资源嗅探**。界面是一张下载任务表：自绘标题栏下面是工具栏，左边是类别和分类，中间列出名称、大小、状态、进度、速度和剩余时间。底部状态栏显示任务数、总速度、下载目录和剩余空间。
 
@@ -60,8 +60,8 @@
 
 | 平台 | 安装包 | 体积 | 系统要求 |
 | --- | --- | --- | --- |
-| Windows 10 / 11（x64） | `FastSave_0.4.3_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
-| macOS（Apple Silicon + Intel） | `FastSave_0.4.3_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
+| Windows 10 / 11（x64） | `FastSave_0.4.4_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS（Apple Silicon + Intel） | `FastSave_0.4.4_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
 
 **Windows 安装**
 
@@ -202,7 +202,7 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ```
 ┌ 标题栏 ───────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.3                                              剪贴板  ─ □ ✕ │
+│ FastSave v0.4.4                                              剪贴板  ─ □ ✕ │
 ├ 工具栏 ───────────────────────────────────────────────────────────────────┤
 │ 添加 URL  恢复  暂停  全部暂停 │ 删除  打开  打开文件夹  清空 │ 选项   搜索 │
 ├ 左侧 ──────────┬ 任务表 ──────────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.3_x64-setup.exe` | 当前用户 / 所有用户二选一 |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.3_universal.dmg` | 通用磁盘映像 |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.4_x64-setup.exe` | 当前用户 / 所有用户二选一 |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.4_universal.dmg` | 通用磁盘映像 |
 
 `.github/workflows/release.yml` 在推送 `v*` 标签或手动指定标签时，分别构建 Windows 与 macOS，并校验：
 
@@ -406,7 +406,7 @@ EOF
 
 ## Chrome 嗅探扩展
 
-`extension/` 是 MV3 扩展（**FastSave 0.2.5**，与主程序同名），不需要上架：
+`extension/` 是 MV3 扩展（**FastSave 0.2.7**，与主程序同名），不需要上架：
 
 1. 打开 `chrome://extensions`，右上角开启「开发者模式」。
 2. 点「加载已解压的扩展程序」，选本仓库的 `extension/` 目录（或在应用里「设置 → 引擎与组件 → 复制扩展路径」拿打包后的副本）。
@@ -414,8 +414,8 @@ EOF
 
 扩展做这些事：
 
-- 右键菜单：`使用 FastSave 下载链接`、`下载媒体`、`下载图片`、`下载选中链接`、`下载此页`。
-- 点击常见的文件下载链接时，直接交给 FastSave，并取消浏览器里刚冒出来的那一份。按住 Alt 再点，这一次仍由浏览器下载。普通网页和图片另存为不会被抢走。
+- 右键菜单：在普通网页上右键可以看到「使用 FastSave 下载」。点链接、图片、视频或选中的地址时交给对应内容，点空白处是下载此页。
+- 点击常见的文件下载链接时，先拦住浏览器的默认下载，再把地址交给 FastSave。程序没开时用这次点击拉起；已经在运行时直接发给本机端口。浏览器里已经开始的下载，要等 FastSave 确认收到后再取消。按住 Alt 再点，这一次仍由浏览器下载。普通网页和图片另存为不会被抢走。
 - `content.js` 给 `<video>` 挂「下载当前视频」按钮，只在鼠标悬停的视频或正在播放的最大视频上出现，位置钉住，不跟着 YouTube 首页预览乱跑。点击后把页面地址与真实 `src` 发给 FastSave。
 - `bg.js` 用 `webRequest` 观察媒体与 XHR 响应，命中音视频就 `POST /sniff` 上报，按 URL 去重。
 - 主程序没启动时，扩展用 `fastsave://grab?...` 拉起应用，落地即开始下载；服务端会拒绝低于 0.2.2 的旧扩展上报。
@@ -501,7 +501,7 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 - **DRM 加密流不支持**：奈飞、优酷、腾讯视频会员、爱奇艺等平台的加密流无法解析，重连也过不去。
 - **需要登录态的站点要 cookies**：抖音、小红书、微博、Vimeo、Reddit、Instagram、TikTok 等，未接「从浏览器导入 cookies」前会解析失败。
 - **无提取器的站点**：快手这类 yt-dlp 没有对应 extractor 的站，只能靠扩展嗅到真实 m3u8 / mp4 再由 `fast` 通道下载。
-- **扩展未上架**：只能开发者模式加载；Chrome 重启后若提示「已停用开发者模式扩展」，重新开启即可。
+- **扩展未上架**：只能在 Chrome 或 Edge 的扩展页里用开发者模式加载 `extension/`。开发者模式关掉后，浏览器会停用这份扩展，右键和下载拦截会一起消失。
 - **嗅探列表不持久化**：重启后清空（下载任务与设置会持久化）。
 - **yt-dlp 进度是估算**：按输出文件大小推算，遇到分片流可能略跳。
 - **aria2 子进程**：应用被强制结束时可能留下 aria2c 孤儿进程，下次启动会尝试清理；正常退出会带走。
@@ -511,7 +511,13 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## 更新日志
 
-### v0.4.3（当前）
+### v0.4.4（当前）
+
+- 扩展 0.2.7：点击下载链接时拦住浏览器默认下载，并把地址交给 FastSave。程序没开时在这次点击里拉起；已经开着时直接送进当前程序。浏览器里已经开始的下载，确认收到后才取消。
+- 右键菜单固定为「使用 FastSave 下载」，不再在扩展后台被唤醒时消失。
+- 几秒内的同一条外部链接只收一次。磁力链和没有清晰度可选的直链会直接开始下载。
+
+### v0.4.3
 
 - 主窗口跟着宽度收缩：任务表六列都留在窗口里，「剩余时间」不再被右缘裁掉。
 - 左侧菜单图标不再抢走文字宽度，窄窗口里「所有下载」「正在下载」也能完整显示。分类选中和当前视图用不同的底色。

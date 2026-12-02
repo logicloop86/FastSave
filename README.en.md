@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-and-macos-compatibility)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.3**.
+A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.4**.
 
 It puts three things in one window: **multi-threaded Range downloads for direct links**, **video-site parsing and downloading**, and **browser resource sniffing**. The UI is a task table: a custom title bar, a toolbar, categories on the left, and columns for name, size, status, progress, speed and time remaining. The status bar shows the task count, total speed, download folder and free disk space.
 
@@ -60,8 +60,8 @@ Official installers are published on [GitHub Releases](https://github.com/logicl
 
 | Platform | Installer | Size | Requirements |
 | --- | --- | --- | --- |
-| Windows 10 / 11 (x64) | `FastSave_0.4.3_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
-| macOS (Apple Silicon + Intel) | `FastSave_0.4.3_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
+| Windows 10 / 11 (x64) | `FastSave_0.4.4_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
+| macOS (Apple Silicon + Intel) | `FastSave_0.4.4_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
 
 **Windows install**
 
@@ -202,7 +202,7 @@ Pause is soft (shards exit at slice boundaries and keep their connections); dele
 
 ```
 ┌ Title bar ────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.3                                          Clipboard  ─ □ ✕ │
+│ FastSave v0.4.4                                          Clipboard  ─ □ ✕ │
 ├ Toolbar ──────────────────────────────────────────────────────────────────┤
 │ Add URL  Resume  Pause  Pause all │ Delete  Open  Folder  Clear │ Options   │
 ├ Sidebar ────────┬ Task table ─────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.3_x64-setup.exe` | Current user / all users |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.3_universal.dmg` | Universal disk image |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.4_x64-setup.exe` | Current user / all users |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.4_universal.dmg` | Universal disk image |
 
 `.github/workflows/release.yml` builds Windows and macOS on a `v*` tag (or a manual tag) and verifies:
 
@@ -406,7 +406,7 @@ Platform differences live in `src-tauri/src/platform.rs` and the window config; 
 
 ## Chrome sniffing extension
 
-`extension/` is an MV3 extension (**FastSave 0.2.5**, same name as the app) that does not need a store listing:
+`extension/` is an MV3 extension (**FastSave 0.2.7**, same name as the app) that does not need a store listing:
 
 1. Open `chrome://extensions` and enable Developer mode.
 2. Click "Load unpacked" and select the repo's `extension/` folder (or use "Settings → Engines & components → Copy extension path" for the packaged copy).
@@ -414,8 +414,8 @@ Platform differences live in `src-tauri/src/platform.rs` and the window config; 
 
 The extension does the following:
 
-- Context menu, shown in Chinese: `使用 FastSave 下载链接`, `使用 FastSave 下载媒体`, `使用 FastSave 下载图片`, `使用 FastSave 下载选中链接`, `使用 FastSave 下载此页`.
-- Clicking a typical file-download link hands it to FastSave and cancels the copy that just appeared in the browser. Hold Alt and click to leave that one to the browser. Ordinary web pages and "save image as" are left alone.
+- Context menu: right-click a normal web page and choose「使用 FastSave 下载」. A link, image, video or selected address is sent as that item; empty page space downloads the page.
+- Clicking a typical file-download link cancels the browser's own download and hands the address to FastSave. If the app is closed, the click itself launches it; if it is already running, the address goes straight to the local port. A download the browser already started is cancelled only after FastSave confirms it. Hold Alt and click to leave that one to the browser. Ordinary web pages and "save image as" are left alone.
 - `content.js` adds a "Download this video" button to `<video>` elements, shown only on the hovered video or the largest playing one, pinned in place so it does not wander with YouTube home previews. Clicking sends the page URL and the real `src` to FastSave.
 - `bg.js` uses `webRequest` to watch media and XHR responses, POSTing audio/video hits to `/sniff`, deduplicated by URL.
 - When the app is not running, the extension launches it with `fastsave://grab?...` and the download starts on arrival; the server rejects reports from extensions older than 0.2.2.
@@ -501,7 +501,7 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 - **DRM streams unsupported**: encrypted streams from Netflix, Youku, Tencent Video VIP, iQiyi and similar cannot be parsed, and retries will not help.
 - **Login-gated sites need cookies**: Douyin, Xiaohongshu, Weibo, Vimeo, Reddit, Instagram, TikTok and others fail to parse until "import cookies from browser" exists.
 - **Sites without extractors**: sites like Kuaishou that yt-dlp has no extractor for can only be downloaded by sniffing the real m3u8 / mp4 with the extension and using the `fast` lane.
-- **Extension not published**: load it in Developer mode; if Chrome disables developer-mode extensions after a restart, re-enable it.
+- **Extension not published**: load `extension/` from the Chrome or Edge extensions page with Developer mode on. Turning Developer mode off disables the extension, and the context menu and download handoff disappear with it.
 - **Sniff list is not persisted**: cleared on restart (download tasks and settings are persisted).
 - **yt-dlp progress is estimated**: derived from the output file size and may jump on fragment streams.
 - **aria2 child process**: force-quitting the app may leave an orphan aria2c, cleaned up on the next launch; a normal quit takes it along.
@@ -511,7 +511,13 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## Changelog
 
-### v0.4.3 (current)
+### v0.4.4 (current)
+
+- Extension 0.2.7: clicking a download link cancels the browser's own download and hands the address to FastSave. A closed app is launched by that click; a running app receives the address directly. A download the browser already started is cancelled only after FastSave confirms it.
+- The context menu stays as「使用 FastSave 下载」and is no longer cleared when the extension background wakes up.
+- The same external link is accepted only once within a few seconds. Magnet links and direct files with no quality list start downloading immediately.
+
+### v0.4.3
 
 - The main window shrinks with its width: all six task columns stay inside the window, and "time remaining" is no longer cut off at the right edge.
 - Sidebar icons no longer take width away from the labels, so "All downloads" and "Downloading" stay fully visible in a narrow window. A selected kind uses a different background from the current view.
