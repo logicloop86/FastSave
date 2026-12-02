@@ -681,7 +681,8 @@ function demoAnalyze(u) {
 
 /* 外部来的链接（第二个实例转发 / 系统磁力链接 / 托盘唤起 / 浏览器扩展）统一在这里落地 */
 const recentExternal = new Map();
-function handleExternal(url, autoStart) {
+const decodeKeys = new Map();
+function handleExternal(url, autoStart, decodeKey) {
   const u = (url || '').trim();
   if (!u) return;
   const now = Date.now();
@@ -689,8 +690,9 @@ function handleExternal(url, autoStart) {
   // 点击会同时走协议和本地端口，几秒内的同一条链接只处理一次。
   if (recentExternal.has(u) && now - recentExternal.get(u) < 4000) return;
   recentExternal.set(u, now);
+  if (decodeKey) decodeKeys.set(u, String(decodeKey));
   if (parsing || adding || state.analysis?.source === 'ytdlp') {
-    state.pendingExternal.push({ url: u, autoStart });
+    state.pendingExternal.push({ url: u, autoStart, decodeKey: decodeKey || '' });
     return;
   }
   setPage('queue');
@@ -714,7 +716,7 @@ function clearAnalysis() {
 function showNextExternal() {
   if (parsing || adding || state.analysis?.source === 'ytdlp') return;
   const next = state.pendingExternal.shift();
-  if (next) handleExternal(next.url, next.autoStart);
+  if (next) handleExternal(next.url, next.autoStart, next.decodeKey);
 }
 
 async function analyze(autoStart = true) {
@@ -799,6 +801,7 @@ async function startDownload(start = true) {
       fmt: pickExt || null,
       total: (card && card.size) || 0,
       res: (card && card.head) || null,
+      decodeKey: decodeKeys.get(u) || null,
       start: willStart,
     });
     toast(willStart ? '已开始下载' : '已加入队列，先暂停着');
@@ -1662,7 +1665,7 @@ function bindEvents() {
     });
     const receive = async () => {
       const links = await inv('take_pending_links');
-      for (const link of links) handleExternal(link.url, link.grab);
+      for (const link of links) handleExternal(link.url, link.grab, link.decodeKey);
     };
     // 先订阅，再取启动时累积的请求。由后端一次取走，避免重复解析。
     evtApi.listen('fs-incoming', () => receive().catch(() => {}))

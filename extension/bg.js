@@ -1,5 +1,25 @@
 // 监听网络请求，记录每个标签页出现过的媒体地址
 const KEY = 'dl_media';
+const wxKeys = new Map();
+
+function rememberWxKey(url, decodeKey) {
+  const key = String(decodeKey || '').trim();
+  if (!url || !/^\d{1,20}$/.test(key)) return;
+  wxKeys.set(url, key);
+  try {
+    const enc = new URL(url).searchParams.get('encfilekey');
+    if (enc) wxKeys.set('enc:' + enc, key);
+  } catch (e) {}
+}
+
+function wxKeyFor(url) {
+  if (wxKeys.has(url)) return wxKeys.get(url);
+  try {
+    const enc = new URL(url).searchParams.get('encfilekey');
+    if (enc && wxKeys.has('enc:' + enc)) return wxKeys.get('enc:' + enc);
+  } catch (e) {}
+  return '';
+}
 let mediaQueue = Promise.resolve();
 
 async function load() {
@@ -71,7 +91,7 @@ chrome.webRequest.onResponseStarted.addListener(async (d) => {
       const list = map[d.tabId] || [];
       const duplicate = list.findIndex(x => x.url === d.url && x.frameId === d.frameId && x.documentId === d.documentId);
       if (duplicate >= 0) list.splice(duplicate, 1);
-      list.push({ url: d.url, size, ct, kind, frameId: d.frameId, documentId: d.documentId, ts: Date.now() });
+      list.push({ url: d.url, size, ct, kind, frameId: d.frameId, documentId: d.documentId, ts: Date.now(), decodeKey: wxKeyFor(d.url) });
       map[d.tabId] = list.slice(-30);
       await save(map);
       return duplicate < 0;
@@ -80,7 +100,11 @@ chrome.webRequest.onResponseStarted.addListener(async (d) => {
       await fetch('http://127.0.0.1:17890/sniff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-DL-Token': 'fastsave-local' },
-        body: JSON.stringify({ src: d.url, pageUrl: /^https?:\/\//i.test(d.initiator || '') ? d.initiator : '' }),
+        body: JSON.stringify({
+          src: d.url,
+          pageUrl: /^https?:\/\//i.test(d.initiator || '') ? d.initiator : '',
+          decodeKey: wxKeyFor(d.url),
+        }),
       });
     }
   } catch (e) {}
@@ -93,11 +117,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cutoff = Date.now() - 15 * 60 * 1000;
       return (map[tabId] || []).filter(item => item.ts >= cutoff &&
         item.frameId === sender.frameId && item.documentId === sender.documentId)
-        .sort((a, b) => score(b) - score(a) || b.ts - a.ts);
+        .sort((a, b) => score(b) - score(a) || b.ts - a.ts)
+        .map(item => ({ ...item, decodeKey: item.decodeKey || wxKeyFor(item.url) }));
     }).then(list => sendResponse({ list }), () => sendResponse({ list: [] }));
     return true;
   }
   // 点「下载」→ 交给主程序（17899 单实例端口），主程序会弹到前台并直接开下
+  if (msg && msg.type === 'wx-key') {
+    rememberWxKey(msg.url, msg.decodeKey);
+    return;
+  }
   if (msg && msg.type === 'grab') {
     grab(msg).then(sendResponse);
     return true;
@@ -121,6 +150,7 @@ async function grab(msg) {
     src: (msg.src || '').slice(0, 4000),
     title: (msg.title || '').slice(0, 500),
     prefer: msg.prefer === 'src' ? 'src' : '',
+    decodeKey: msg.decodeKey || wxKeyFor(msg.src || ''),
   });
   const deadline = Date.now() + ((msg.waitForApp || msg.launch) ? 20000 : 1500);
   let triedLaunch = false;
@@ -160,6 +190,7 @@ async function openProtocol(msg) {
     src: msg.src || '',
     title: (msg.title || '').slice(0, 500),
     prefer: msg.prefer === 'src' ? 'src' : '',
+    decodeKey: msg.decodeKey || wxKeyFor(msg.src || ''),
   });
   try {
     const tab = await chrome.tabs.create({ url: 'fastsave://grab?' + query.toString(), active: false });

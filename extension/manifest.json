@@ -19,6 +19,31 @@
   "content_scripts": [
     {
       "matches": [
+        "*://*.weixin.qq.com/*",
+        "*://*.video.qq.com/*",
+        "*://*.tc.qq.com/*"
+      ],
+      "js": [
+        "wx-hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.weixin.qq.com/*",
+        "*://*.video.qq.com/*",
+        "*://*.tc.qq.com/*"
+      ],
+      "js": [
+        "wx-bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
         "<all_urls>"
       ],
       "js": [

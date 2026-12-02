@@ -4,7 +4,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -87,6 +87,9 @@ pub struct Task {
     pub sel: Option<String>, // yt-dlp 指定的清晰度/格式 id
     #[serde(default)]
     pub added_at: i64,
+    /// 微信视频号这次播放地址对应的解密密钥。密钥和地址必须来自同一次响应。
+    #[serde(default)]
+    pub decode_key: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -306,14 +309,275 @@ fn is_youtube_host(host: &str) -> bool {
         host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
-fn is_media_site(url: &str) -> bool {
-    let hosts = [
-        "youtube.com", "youtu.be", "youtube-nocookie.com", "bilibili.com", "b23.tv", "douyin.com", "iesdouyin.com",
-        "vimeo.com", "twitter.com", "x.com", "instagram.com", "facebook.com", "tiktok.com",
-        "twitch.tv", "dailymotion.com", "weibo.com", "ixigua.com", "kuaishou.com",
-    ];
+fn host_in(url: &str, hosts: &[&str]) -> bool {
     let host = host_of(url);
     hosts.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// 和浏览器里点播放时一致。国内视频 CDN 看到 reqwest 默认标识、又没有来源页，
+/// 仍会回 200 和 video/mp4，正文却是一段 JSON，存下来无法播放。
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// 只对播放地址补来源页。页面链接仍交给 yt-dlp 自己带，避免盖掉它的站点逻辑。
+fn playback_referer(url: &str) -> Option<&'static str> {
+    const DOUYIN: &[&str] = &[
+        "douyinvod.com", "douyincdn.com", "byteimg.com", "ibyteimg.com", "bytecdn.cn", "pstatp.com", "snssdk.com",
+    ];
+    const XHS: &[&str] = &["xhscdn.com", "xhscdn.net"];
+    const KUAISHOU: &[&str] = &["kwimgs.com", "yximgs.com", "kwaicdn.com", "gifshow.com", "kuaishou.com"];
+    const WECHAT: &[&str] = &["video.qq.com", "wxapp.tc.qq.com", "qpic.cn", "weixin.qq.com"];
+    const BILI: &[&str] = &["bilivideo.com", "bilivideo.cn", "hdslb.com"];
+    if host_in(url, DOUYIN) {
+        Some("https://www.douyin.com/")
+    } else if host_in(url, XHS) {
+        Some("https://www.xiaohongshu.com/")
+    } else if host_in(url, KUAISHOU) {
+        Some("https://www.kuaishou.com/")
+    } else if host_in(url, WECHAT) {
+        Some("https://channels.weixin.qq.com/")
+    } else if host_in(url, BILI) {
+        Some("https://www.bilibili.com/")
+    } else if host_in(url, &["googlevideo.com"]) {
+        Some("https://www.youtube.com/")
+    } else {
+        None
+    }
+}
+
+fn with_playback(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    match playback_referer(url) {
+        Some(referer) => req.header("Referer", referer).header("Origin", referer.trim_end_matches('/')),
+        None => req,
+    }
+}
+
+fn playable_header(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"FLV")
+        || bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || bytes.starts_with(b"#EXT")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        || bytes.first() == Some(&0x47)
+}
+
+/// 站点拒绝时常见的正文：纯文本 JSON 或 HTML，文件名却是 .mp4。
+fn payload_is_text(path: &Path) -> bool {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 64];
+    let n = std::io::Read::read(&mut file, &mut buf).unwrap_or(0);
+    if n == 0 {
+        return true;
+    }
+    let sample = &buf[..n];
+    !playable_header(sample) && sample.iter().all(u8::is_ascii)
+}
+
+fn is_wechat_video_cdn(url: &str) -> bool {
+    host_in(url, &["finder.video.qq.com", "findermp.video.qq.com", "wxapp.tc.qq.com"])
+}
+
+fn parse_decode_key(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn wechat_file_name(url: &str) -> String {
+    let mut hash = 0u32;
+    for byte in url.bytes() {
+        hash = hash.wrapping_mul(167).wrapping_add(byte as u32);
+    }
+    format!("微信视频-{hash:08x}.mp4")
+}
+
+fn file_starts_playable(path: &Path) -> bool {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 16];
+    let n = std::io::Read::read(&mut file, &mut buf).unwrap_or(0);
+    n >= 8 && playable_header(&buf[..n])
+}
+
+/// 视频号文件是普通 MP4，但开头 128KB 用 decode_key 生成的 ISAAC64 密钥流异或过。
+const CHANNELS_PREFIX_BYTES: usize = 128 * 1024;
+
+fn channels_prefix_keystream(seed: u64) -> Vec<u8> {
+    const MASK_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c13;
+    const WORDS: usize = 256;
+    fn mix(v: &mut [u64; 8]) {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *v;
+        a = a.wrapping_sub(e);
+        f ^= h >> 9;
+        h = h.wrapping_add(a);
+        b = b.wrapping_sub(f);
+        g ^= a << 9;
+        a = a.wrapping_add(b);
+        c = c.wrapping_sub(g);
+        h ^= b >> 23;
+        b = b.wrapping_add(c);
+        d = d.wrapping_sub(h);
+        a ^= c << 15;
+        c = c.wrapping_add(d);
+        e = e.wrapping_sub(a);
+        b ^= d >> 14;
+        d = d.wrapping_add(e);
+        f = f.wrapping_sub(b);
+        c ^= e << 20;
+        e = e.wrapping_add(f);
+        g = g.wrapping_sub(c);
+        d ^= f >> 17;
+        f = f.wrapping_add(g);
+        h = h.wrapping_sub(d);
+        e ^= g << 14;
+        g = g.wrapping_add(h);
+        *v = [a, b, c, d, e, f, g, h];
+    }
+    let mut result = [0u64; WORDS];
+    result[0] = seed;
+    let mut memory = [0u64; WORDS];
+    let mut state = [MASK_GOLDEN; 8];
+    for _ in 0..4 {
+        mix(&mut state);
+    }
+    for pass in 0..2 {
+        for start in (0..WORDS).step_by(8) {
+            for (j, word) in state.iter_mut().enumerate() {
+                let source = if pass == 0 { result[start + j] } else { memory[start + j] };
+                *word = word.wrapping_add(source);
+            }
+            mix(&mut state);
+            memory[start..start + 8].copy_from_slice(&state);
+        }
+    }
+    let (mut aa, mut bb, mut cc) = (0u64, 0u64, 0u64);
+    let mut output = vec![0u8; CHANNELS_PREFIX_BYTES];
+    let mut written = 0;
+    while written < CHANNELS_PREFIX_BYTES {
+        cc = cc.wrapping_add(1);
+        bb = bb.wrapping_add(cc);
+        for i in 0..WORDS {
+            let x = memory[i];
+            let transformed = match i % 4 {
+                0 => !(aa ^ (aa << 21)),
+                1 => aa ^ (aa >> 5),
+                2 => aa ^ (aa << 12),
+                _ => aa ^ (aa >> 33),
+            };
+            aa = transformed.wrapping_add(memory[(i + 128) % WORDS]);
+            let y = memory[((x >> 3) & 255) as usize].wrapping_add(aa).wrapping_add(bb);
+            memory[i] = y;
+            bb = memory[((y >> 11) & 255) as usize].wrapping_add(x);
+            result[i] = bb;
+        }
+        for word in result.iter().rev() {
+            if written == CHANNELS_PREFIX_BYTES {
+                break;
+            }
+            output[written..written + 8].copy_from_slice(&word.to_be_bytes());
+            written += 8;
+        }
+    }
+    output
+}
+
+fn apply_channels_prefix(data: &mut [u8], offset: u64, stream: &[u8]) {
+    let Ok(start) = usize::try_from(offset) else {
+        return;
+    };
+    if start >= CHANNELS_PREFIX_BYTES || start >= stream.len() {
+        return;
+    }
+    let count = data.len().min(CHANNELS_PREFIX_BYTES - start).min(stream.len() - start);
+    for (byte, key) in data[..count].iter_mut().zip(&stream[start..start + count]) {
+        *byte ^= *key;
+    }
+}
+
+fn decrypt_channels_prefix(path: &Path, key: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut buf = vec![0u8; CHANNELS_PREFIX_BYTES];
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let stream = channels_prefix_keystream(key);
+    apply_channels_prefix(&mut buf[..n], 0, &stream);
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&buf[..n])?;
+    Ok(())
+}
+
+/// 有密钥就解开视频号文件头。已经是可播放文件时不再异或，避免解两次又变回去。
+fn finish_wechat_file(path: &Path, key: Option<u64>) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Err("找不到下载好的微信视频".into());
+    }
+    if let Some(key) = key {
+        if !file_starts_playable(path) {
+            decrypt_channels_prefix(path, key).map_err(|error| format!("微信视频解密失败：{error}"))?;
+        }
+    }
+    if !file_starts_playable(path) {
+        return Err(if key.is_some() {
+            "微信视频解密后仍然不能播放。请回到页面重新播放，再用下载按钮试一次。".into()
+        } else {
+            "这是加密的微信视频。请先在视频号页面播放，再用视频上的下载按钮保存，这样才会带上解密密钥。".into()
+        });
+    }
+    let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("");
+    if matches!(ext_of_file(name).as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v") {
+        return Ok(None);
+    }
+    let dest = path.with_extension("mp4");
+    if dest != path {
+        std::fs::rename(path, &dest).map_err(|error| format!("无法把微信视频改成 mp4：{error}"))?;
+        return Ok(Some(dest));
+    }
+    Ok(None)
+}
+
+/// yt-dlp 能按页面地址解析出完整视频的站点。短链（v.douyin.com、xhslink.com）也算在内。
+fn is_extractor_site(url: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "bilibili.com", "b23.tv",
+        "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com", "ixigua.com", "weibo.com",
+        "tiktok.com", "vimeo.com", "twitter.com", "x.com", "instagram.com", "facebook.com",
+        "twitch.tv", "dailymotion.com", "acfun.cn", "douyu.com", "huya.com", "youku.com",
+        "iqiyi.com", "v.qq.com", "sohu.com", "pearvideo.com", "cctv.com",
+    ];
+    host_in(url, HOSTS)
+}
+
+/// 这些页面 yt-dlp 还没有提取器。播放器里的真实地址靠浏览器扩展嗅探。
+fn is_sniff_only_site(url: &str) -> bool {
+    const HOSTS: &[&str] = &["kuaishou.com", "gifshow.com", "weixin.qq.com"];
+    host_in(url, HOSTS)
+}
+
+fn is_media_site(url: &str) -> bool {
+    is_extractor_site(url) || is_sniff_only_site(url)
+}
+
+fn is_direct_media_ext(url: &str) -> bool {
+    matches!(
+        ext_of(url).as_str(),
+        "mp4" | "webm" | "m4v" | "mkv" | "mov" | "flv" | "avi" | "wmv" | "ts" | "m4s"
+            | "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav" | "ogg"
+    )
 }
 
 fn wants_ytdlp(url: &str) -> bool {
@@ -324,14 +588,19 @@ fn wants_ytdlp(url: &str) -> bool {
     }
     // 直接指向媒体文件：走 fast/aria 通道，能按 Range 拆多线程；
     // 同时避免 youtube.com 上的 success.mp3 这类提示音被当成「视频站页面」去解析。
-    if matches!(
-        ext.as_str(),
-        "mp4" | "webm" | "m4v" | "mkv" | "mov" | "flv" | "avi" | "wmv" | "ts" | "m4s"
-            | "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav" | "ogg"
-    ) {
+    if is_direct_media_ext(url) {
         return false;
     }
-    is_media_site(url)
+    is_extractor_site(url)
+}
+
+/// 抖音、小红书、微博这些站，公开页经常也要浏览器里的登录态才能解析。
+fn needs_browser_cookies(url: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com", "weibo.com", "tiktok.com",
+        "instagram.com", "twitter.com", "x.com", "youku.com", "iqiyi.com", "v.qq.com",
+    ];
+    host_in(url, HOSTS)
 }
 
 fn is_direct_file(url: &str) -> bool {
@@ -376,11 +645,11 @@ async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&st
         "max-connection-per-server": threads.to_string(),
         "min-split-size": "1M",
         "continue": "true",
+        "user-agent": BROWSER_UA,
     });
+    let referer = referer.filter(|r| !r.is_empty()).or_else(|| playback_referer(url));
     if let Some(r) = referer {
-        if !r.is_empty() {
-            opts["referer"] = json!(r);
-        }
+        opts["referer"] = json!(r);
     }
     if pause {
         opts["pause"] = json!("true");
@@ -409,13 +678,14 @@ struct Probe {
 
 async fn probe(url: &str) -> Option<Probe> {
     let client = reqwest::Client::builder()
+        .user_agent(BROWSER_UA)
         .timeout(std::time::Duration::from_secs(25))
         .danger_accept_invalid_certs(true)
         .build()
         .ok()?;
     let mut probe = Probe { len: 0, ranges: false, name: None, content_type: None };
     let mut found = false;
-    if let Ok(res) = client.head(url).send().await {
+    if let Ok(res) = with_playback(client.head(url), url).send().await {
         found = res.status().is_success();
         probe.len = res
             .headers()
@@ -445,7 +715,7 @@ async fn probe(url: &str) -> Option<Probe> {
     if !found {
         probe = Probe { len: 0, ranges: false, name: None, content_type: None };
     }
-    let Ok(res) = client.get(url).header("Range", "bytes=0-0").send().await else {
+    let Ok(res) = with_playback(client.get(url).header("Range", "bytes=0-0"), url).send().await else {
         return found.then_some(probe);
     };
     if res.status().is_success() {
@@ -676,7 +946,9 @@ async fn run_seg(
 ) {
     use std::io::{Seek, SeekFrom, Write};
     let client = match reqwest::Client::builder()
+        .user_agent(BROWSER_UA)
         .connect_timeout(Duration::from_secs(20))
+        .danger_accept_invalid_certs(true)
         .build()
     {
         Ok(c) => c,
@@ -700,7 +972,7 @@ async fn run_seg(
             return;
         }
         let from = start + done;
-        let req = client.get(&url).header("Range", format!("bytes={}-{}", from, end));
+        let req = with_playback(client.get(&url).header("Range", format!("bytes={}-{}", from, end)), &url);
         let res = match req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -860,7 +1132,7 @@ async fn chunk_worker(
 async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
     let sem = engine.permits.lock().unwrap().clone();
     let def_threads = conn_count(engine.settings.lock().unwrap().threads);
-    let (url, dir, name, total, kind, threads) = {
+    let (url, dir, name, total, kind, threads, decode_key) = {
         let tasks = engine.tasks.lock().unwrap();
         match tasks.iter().find(|t| t.id == id) {
             Some(t) => (
@@ -870,6 +1142,7 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
                 t.total,
                 t.kind.clone(),
                 if t.threads > 0 { conn_count(t.threads) } else { def_threads },
+                t.decode_key,
             ),
             None => {
                 ctl.running.store(false, Ordering::SeqCst);
@@ -1016,6 +1289,11 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
             None => (false, true, false, false),
         }
     };
+    let wechat_file = if all_done && !cancel && is_wechat_video_cdn(&url) {
+        Some(finish_wechat_file(&path, decode_key))
+    } else {
+        None
+    };
     {
         let mut tasks = engine.tasks.lock().unwrap();
         if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
@@ -1030,7 +1308,26 @@ async fn run_task(engine: Arc<Engine>, id: String, ctl: Arc<Ctl>) {
                     }
                     sg.speed = 0;
                 }
+            } else if all_done && matches!(wechat_file, Some(Err(_))) {
+                t.status = "error".into();
+                t.speed = 0;
+                t.error = match &wechat_file {
+                    Some(Err(message)) => Some(message.clone()),
+                    _ => None,
+                };
+            } else if all_done && matches!(kind.as_str(), "video" | "audio") && payload_is_text(&path) {
+                t.status = "error".into();
+                t.speed = 0;
+                t.error = Some("下到的不是可播放的视频。站点拒绝了这个地址，或播放地址已经失效。请回到页面重新播放后再下载。".into());
             } else if all_done {
+                if let Some(Ok(Some(renamed))) = &wechat_file {
+                    if let Some(name) = renamed.file_name().and_then(|item| item.to_str()) {
+                        t.name = name.to_string();
+                    }
+                    t.output_file = Some(renamed.clone());
+                    t.kind = "video".into();
+                    t.fmt = "MP4".into();
+                }
                 t.status = "done".into();
                 t.done = t.total;
                 t.speed = 0;
@@ -1347,6 +1644,15 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
         cmd.arg("-f").arg(format);
     }
     configure_ytdlp(&mut cmd);
+    if let Some(referer) = playback_referer(&url) {
+        cmd.arg("--referer").arg(referer);
+        cmd.arg("--user-agent").arg(BROWSER_UA);
+    }
+    if !cookie_opt_out().lock().unwrap().contains(&task_id) {
+        if let Some(browser) = browser_for_cookies(&url) {
+            cmd.args(["--cookies-from-browser", browser]);
+        }
+    }
     if let Some(ffmpeg) = platform::tool_exe("ffmpeg") {
         cmd.arg("--ffmpeg-location").arg(ffmpeg);
     }
@@ -1542,6 +1848,7 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
                 }
             });
             engine.ytdlp_tries.lock().unwrap().remove(&task_id);
+            cookie_opt_out().lock().unwrap().remove(&task_id);
         } else {
             let reason = if timed_out && merging {
                 "音画合并超时，请检查下载目录和磁盘剩余空间".to_string()
@@ -1553,8 +1860,13 @@ fn spawn_ytdlp(engine: Arc<Engine>, task_id: String) {
                 error.unwrap_or_else(|| "yt-dlp 未能完成下载".into())
             };
             let lower = reason.to_ascii_lowercase();
-            let retryable = (timed_out && !merging) || ["timeout", "timed out", "connection", "http error 403", "http error 429", "http error 5"]
-                .iter().any(|word| lower.contains(word));
+            if cookie_read_failed(&reason) {
+                cookie_opt_out().lock().unwrap().insert(task_id.clone());
+            }
+            let retryable = cookie_read_failed(&reason)
+                || (timed_out && !merging)
+                || ["timeout", "timed out", "connection", "http error 403", "http error 429", "http error 5"]
+                    .iter().any(|word| lower.contains(word));
             let attempts = {
                 let mut tries = engine.ytdlp_tries.lock().unwrap();
                 let count = tries.entry(task_id.clone()).or_default();
@@ -1745,6 +2057,7 @@ async fn sync_tasks(engine: &Arc<Engine>) {
     let map = aria_statuses(engine).await;
     let mut changed = false;
     let mut need_thumb: Vec<String> = Vec::new();
+    let mut wechat_done: Vec<(String, PathBuf, Option<u64>)> = Vec::new();
     {
         let mut tasks = engine.tasks.lock().unwrap();
         for t in tasks.iter_mut() {
@@ -1804,7 +2117,10 @@ async fn sync_tasks(engine: &Arc<Engine>) {
                     }
                 }
             }
-            if new_status == "done" && t.kind == "video" && t.thumb.is_none() {
+            if new_status == "done" && t.status != "done" && is_wechat_video_cdn(&t.url) {
+                let file = t.output_file.clone().unwrap_or_else(|| Path::new(&t.dir).join(&t.name));
+                wechat_done.push((t.id.clone(), file, t.decode_key));
+            } else if new_status == "done" && t.kind == "video" && t.thumb.is_none() {
                 need_thumb.push(t.id.clone());
             }
             if t.status != new_status {
@@ -1815,6 +2131,30 @@ async fn sync_tasks(engine: &Arc<Engine>) {
     }
     if changed {
         engine.save_tasks();
+    }
+    for (id, file, key) in wechat_done {
+        match finish_wechat_file(&file, key) {
+            Ok(renamed) => {
+                update_task(engine, &id, |task| {
+                    if let Some(path) = renamed {
+                        if let Some(name) = path.file_name().and_then(|item| item.to_str()) {
+                            task.name = name.to_string();
+                        }
+                        task.output_file = Some(path);
+                    }
+                    task.kind = "video".into();
+                    task.fmt = "MP4".into();
+                });
+                spawn_thumb(engine.clone(), id);
+            }
+            Err(message) => {
+                update_task(engine, &id, |task| {
+                    task.status = "error".into();
+                    task.speed = 0;
+                    task.error = Some(message);
+                });
+            }
+        }
     }
     for id in need_thumb {
         spawn_thumb(engine.clone(), id);
@@ -1831,6 +2171,7 @@ struct TaskMeta {
     total: Option<u64>,
     res: Option<String>,
     connection_limit: Option<u32>,
+    decode_key: Option<u64>,
 }
 
 async fn add_task_impl(
@@ -1895,6 +2236,7 @@ async fn add_task_impl(
         gid: None,
         sel,
         added_at: now(),
+        decode_key: None,
     };
 
     // 前端解析过的信息优先落库：避免 yt-dlp 任务显示成 URL 尾巴（YouTube 的
@@ -1925,6 +2267,19 @@ async fn add_task_impl(
         task.total = t0;
     }
     task.res = meta.res.clone().filter(|s| !s.trim().is_empty());
+    task.decode_key = meta.decode_key;
+    if is_wechat_video_cdn(url) {
+        task.kind = "video".into();
+        task.fmt = "MP4".into();
+        if !matches!(ext_of_file(&task.name).as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v") {
+            let stem = file_base(&task.name);
+            task.name = if stem.is_empty() || stem.eq_ignore_ascii_case("stodownload") {
+                wechat_file_name(url)
+            } else {
+                format!("{stem}.mp4")
+            };
+        }
+    }
 
     if use_aria {
         if !engine.alive.load(Ordering::SeqCst) {
@@ -2005,9 +2360,18 @@ async fn add_task(
     total: Option<u64>,
     res: Option<String>,
     connection_limit: Option<u32>,
+    decode_key: Option<String>,
     start: Option<bool>,
 ) -> Result<String, String> {
-    let meta = TaskMeta { name, kind, fmt, total, res, connection_limit };
+    let meta = TaskMeta {
+        name,
+        kind,
+        fmt,
+        total,
+        res,
+        connection_limit,
+        decode_key: decode_key.as_deref().and_then(parse_decode_key),
+    };
     add_task_impl(&state, &url, dir, sel, meta, start.unwrap_or(true)).await
 }
 
@@ -2521,9 +2885,99 @@ fn configure_ytdlp(cmd: &mut Command) {
     }
 }
 
+fn cookie_opt_out() -> &'static Mutex<HashSet<String>> {
+    static CELL: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn cookie_db(browser: &str) -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        match browser {
+            "edge" => local.join("Microsoft").join("Edge").join("User Data").join("Default"),
+            "chrome" => local.join("Google").join("Chrome").join("User Data").join("Default"),
+            _ => return None,
+        }
+    } else {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let support = home.join("Library").join("Application Support");
+        match browser {
+            "edge" => support.join("Microsoft Edge").join("Default"),
+            "chrome" => support.join("Google").join("Chrome").join("Default"),
+            _ => return None,
+        }
+    };
+    let modern = base.join("Network").join("Cookies");
+    if modern.is_file() {
+        return Some(modern);
+    }
+    let legacy = base.join("Cookies");
+    legacy.is_file().then_some(legacy)
+}
+
+fn browser_for_cookies(url: &str) -> Option<&'static str> {
+    if !needs_browser_cookies(url) {
+        return None;
+    }
+    if cookie_db("edge").is_some() {
+        Some("edge")
+    } else if cookie_db("chrome").is_some() {
+        Some("chrome")
+    } else {
+        None
+    }
+}
+
+fn cookie_read_failed(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("cookie database")
+        || lower.contains("could not copy")
+        || lower.contains("failed to decrypt")
+        || (lower.contains("cookie") && lower.contains("could not find"))
+}
+
+fn explain_video_error(url: &str, reason: &str) -> String {
+    if is_sniff_only_site(url) {
+        return "微信视频号和快手还不能用页面链接直接解析。请在浏览器里打开并播放，再点视频上的「下载当前视频」。".into();
+    }
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("sign in") || lower.contains("login") || lower.contains("logged in") || lower.contains("fresh cookies") || reason.contains("登录") {
+        return format!("{reason}。请先在 Edge 或 Chrome 登录该网站，再重新解析。");
+    }
+    reason.chars().take(500).collect()
+}
+
 async fn ytdlp_analysis(exe: PathBuf, url: &str) -> Result<Analysis, String> {
+    let attempts: Vec<Option<&str>> = match browser_for_cookies(url) {
+        Some(browser) => vec![Some(browser), None],
+        None => vec![None],
+    };
+    let mut last = String::new();
+    for browser in attempts {
+        match ytdlp_analysis_once(exe.clone(), url, browser).await {
+            Ok(analysis) => return Ok(analysis),
+            Err(reason) => {
+                let retry_without_cookies = browser.is_some() && cookie_read_failed(&reason);
+                last = reason;
+                if !retry_without_cookies {
+                    break;
+                }
+            }
+        }
+    }
+    Err(explain_video_error(url, &last))
+}
+
+async fn ytdlp_analysis_once(exe: PathBuf, url: &str, browser: Option<&str>) -> Result<Analysis, String> {
     let mut cmd = tokio::process::Command::new(exe);
     configure_ytdlp(cmd.as_std_mut());
+    if let Some(browser) = browser {
+        cmd.arg("--cookies-from-browser").arg(browser);
+    }
+    if let Some(referer) = playback_referer(url) {
+        cmd.arg("--referer").arg(referer);
+        cmd.arg("--user-agent").arg(BROWSER_UA);
+    }
     platform::hide_console(cmd.as_std_mut());
     cmd.args(["-J", "--no-playlist", "--skip-download", "--no-color", "--", url])
         .stdout(Stdio::piped())
@@ -2658,6 +3112,11 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
             qualities: Vec::new(),
             error: None,
         });
+    }
+
+    // 微信视频号、快手的网页本身没有提取器，探测只会得到 HTML。
+    if is_sniff_only_site(&url) && !is_direct_media_ext(&url) && !matches!(ext_of(&url).as_str(), "m3u8" | "mpd") {
+        return Ok(err("微信视频号和快手还不能用页面链接直接解析。请在浏览器里打开并播放，再点视频上的「下载当前视频」。"));
     }
 
     // 视频站点 / m3u8 交给 yt-dlp 先解析，拿到标题、清晰度和体积
@@ -3293,6 +3752,11 @@ fn start_sniff_server(engine: Arc<Engine>) {
             }
             let target = if src.is_empty() { page.clone() } else { src.clone() };
             let mode = engine.settings.lock().unwrap().sniff_mode.clone();
+            let decode_key = parsed.get("decodeKey").and_then(|item| match item {
+                Value::String(text) => parse_decode_key(text),
+                Value::Number(number) => number.as_u64(),
+                _ => None,
+            });
             let new_resource = {
                 let mut sniff = engine.sniff.lock().unwrap();
                 if sniff.iter().any(|s| s.url == target) {
@@ -3308,7 +3772,15 @@ fn start_sniff_server(engine: Arc<Engine>) {
                 let t = target.clone();
                 let start_now = mode == "auto";
                 tauri::async_runtime::spawn(async move {
-                    let _ = add_task_impl(&eng, &t, None, None, TaskMeta::default(), start_now).await;
+                    let _ = add_task_impl(
+                        &eng,
+                        &t,
+                        None,
+                        None,
+                        TaskMeta { decode_key, ..TaskMeta::default() },
+                        start_now,
+                    )
+                    .await;
                 });
             }
             let _ = req.respond(
@@ -3330,6 +3802,9 @@ struct IncomingLink {
     url: String,
     /// true = 用户在浏览器里点了“下载当前视频”，落地后直接开始下载
     grab: bool,
+    /// 视频号解密密钥，用字符串传递，避免前端把大整数截断。
+    #[serde(rename = "decodeKey", default, skip_serializing_if = "Option::is_none")]
+    decode_key: Option<String>,
 }
 
 /// 用户在右键菜单或下载链接上明确点中的地址：直链、磁力都按这条下，
@@ -3359,10 +3834,9 @@ fn grab_target(page: &str, src: &str, prefer_src: bool) -> Option<String> {
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
     let src = reqwest::Url::parse(src.trim()).ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
-    // 老版本扩展可能仍传 YouTube 的音、画分轨。交给页面解析才能获得完整画质。
+    // 页面能被 yt-dlp 解析时，不用播放器里的分轨或 CDN 直链，否则容易下成无声或只有预览。
     if let Some(url) = page.as_ref() {
-        let host = url.host_str().unwrap_or("");
-        if is_youtube_host(host) {
+        if is_extractor_site(url.as_str()) {
             return Some(url.to_string());
         }
     }
@@ -3387,17 +3861,27 @@ fn parse_grab_uri(s: &str) -> Option<String> {
     grab_target(&page, &src, prefer_src)
 }
 
+fn grab_decode_key(uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    if url.scheme() != "fastsave" || url.host_str() != Some("grab") {
+        return None;
+    }
+    url.query_pairs().find_map(|(key, value)| {
+        (key.as_ref() == "decodeKey").then(|| parse_decode_key(&value).map(|item| item.to_string())).flatten()
+    })
+}
+
 /// 命令行里带的“下载链接”：open-with / 默认磁力链接 / 拖到 exe 上都会走这里，
 /// 以及扩展在主程序没开时通过 fastsave:// 协议拉起的链接。
 fn external_arg() -> Option<IncomingLink> {
     for a in std::env::args().skip(1) {
         let t = a.trim();
         if let Some(url) = parse_grab_uri(t) {
-            return Some(IncomingLink { url, grab: true });
+            return Some(IncomingLink { url, grab: true, decode_key: grab_decode_key(t) });
         }
         let l = t.to_ascii_lowercase();
         if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("magnet:") || l.ends_with(".torrent") {
-            return Some(IncomingLink { url: t.to_string(), grab: false });
+            return Some(IncomingLink { url: t.to_string(), grab: false, decode_key: None });
         }
     }
     None
@@ -3533,22 +4017,26 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
 
             // 浏览器扩展点「下载」：/grab 收 JSON，取出页面链接 → 弹前台 + 交给前端解析下载
             if first.starts_with("POST /GRAB") {
-                let link = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| {
-                        let page = v.get("pageUrl").and_then(Value::as_str).unwrap_or("");
-                        let src = v.get("src").and_then(Value::as_str).unwrap_or("");
-                        let prefer_src = v
-                            .get("prefer")
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("src"));
-                        grab_target(page, src, prefer_src)
-                    });
+                let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or(Value::Null);
+                let link = {
+                    let page = parsed.get("pageUrl").and_then(Value::as_str).unwrap_or("");
+                    let src = parsed.get("src").and_then(Value::as_str).unwrap_or("");
+                    let prefer_src = parsed
+                        .get("prefer")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("src"));
+                    grab_target(page, src, prefer_src)
+                };
                 match link {
                     Some(u) => {
                         // 先把窗口拿到前台：前端收到事件后会 focus 输入框，窗口还藏着的话焦点会丢
                         show_main_window(&app);
-                        queue_incoming(&app, IncomingLink { url: u, grab: true });
+                        let decode_key = parsed.get("decodeKey").and_then(|item| match item {
+                            Value::String(text) => parse_decode_key(text).map(|key| key.to_string()),
+                            Value::Number(number) => number.as_u64().map(|key| key.to_string()),
+                            _ => None,
+                        });
+                        queue_incoming(&app, IncomingLink { url: u, grab: true, decode_key });
                         let payload: &[u8] = r#"{"ok":true}"#.as_bytes();
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -3575,7 +4063,7 @@ Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\
             }
 
             if !body.is_empty() {
-                queue_incoming(&app, IncomingLink { url: body, grab: false });
+                queue_incoming(&app, IncomingLink { url: body, grab: false, decode_key: None });
             }
             show_main_window(&app);
             let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -3993,6 +4481,87 @@ mod grab_tests {
     }
 
     #[test]
+    fn douyin_page_wins_over_the_cdn_file() {
+        let got = grab_target(
+            "https://www.douyin.com/video/7123456789012345678",
+            "https://v.douyinvod.com/play/a.mp4",
+            false,
+        )
+        .unwrap();
+        assert!(got.contains("douyin.com/video/"), "{got}");
+    }
+
+    #[test]
+    fn wechat_page_is_not_sent_to_the_extractor() {
+        let page = "https://channels.weixin.qq.com/web/pages/feed";
+        assert!(is_sniff_only_site(page));
+        assert!(!wants_ytdlp(page));
+        assert!(wants_ytdlp("https://channels.weixin.qq.com/play/a.m3u8"));
+    }
+
+    #[test]
+    fn captured_cdn_urls_get_the_page_referer() {
+        assert_eq!(playback_referer("https://v.douyinvod.com/play/a.mp4?x=1"), Some("https://www.douyin.com/"));
+        assert_eq!(playback_referer("https://sns-video-bd.xhscdn.com/stream/a.mp4"), Some("https://www.xiaohongshu.com/"));
+        assert_eq!(playback_referer("https://v.kwaicdn.com/ksc1/a.mp4"), Some("https://www.kuaishou.com/"));
+        assert_eq!(playback_referer("https://finder.video.qq.com/a.mp4"), Some("https://channels.weixin.qq.com/"));
+        assert_eq!(playback_referer("https://wxapp.tc.qq.com/251/20302/stodownload?idx=1"), Some("https://channels.weixin.qq.com/"));
+        assert_eq!(playback_referer("https://www.douyin.com/video/7123456789012345678"), None);
+        assert_eq!(playback_referer("https://example.com/files/a.mp4"), None);
+    }
+
+    #[test]
+    fn wechat_keystream_matches_the_published_vector_and_restores_ftyp() {
+        let stream = channels_prefix_keystream(42);
+        let hex: String = stream[..64].iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "bbd61fa5105a596a9b3cc89c4acb57baf2469ccfa2bc2790c84d04a408160c5d6ef7a3bd4b47bd78772b307de053be9a9f867e3b17f7d5935722e31b375f9c62"
+        );
+        let mut sample = vec![0u8; 32];
+        sample[4..8].copy_from_slice(b"ftyp");
+        apply_channels_prefix(&mut sample, 0, &stream);
+        assert!(!playable_header(&sample));
+        apply_channels_prefix(&mut sample, 0, &stream);
+        assert_eq!(&sample[4..8], b"ftyp");
+        let dir = std::env::temp_dir().join("fastsave-wechat-decrypt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("encrypted.bin");
+        let mut stored = vec![0u8; 64];
+        stored[4..8].copy_from_slice(b"ftyp");
+        stored[8..12].copy_from_slice(b"isom");
+        apply_channels_prefix(&mut stored, 0, &stream);
+        std::fs::write(&file, &stored).unwrap();
+        let renamed = finish_wechat_file(&file, Some(42)).unwrap();
+        let final_path = renamed.unwrap_or(file);
+        assert!(file_starts_playable(&final_path), "{}", final_path.display());
+        assert_eq!(final_path.extension().and_then(|item| item.to_str()), Some("mp4"));
+    }
+
+    #[test]
+    fn json_saved_as_mp4_is_not_playable() {
+        let dir = std::env::temp_dir().join("fastsave-payload-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.mp4");
+        std::fs::write(&bad, br#"{"status_code":403,"status_msg":"forbidden"}"#).unwrap();
+        assert!(payload_is_text(&bad));
+        let good = dir.join("good.mp4");
+        let mut bytes = vec![0, 0, 0, 0x18];
+        bytes.extend_from_slice(b"ftypisom");
+        std::fs::write(&good, &bytes).unwrap();
+        assert!(!payload_is_text(&good));
+    }
+
+    #[test]
+    fn chinese_video_pages_go_to_ytdlp_but_files_do_not() {
+        assert!(wants_ytdlp("https://www.xiaohongshu.com/explore/abc123"));
+        assert!(wants_ytdlp("https://xhslink.com/a/abc"));
+        assert!(wants_ytdlp("https://v.douyin.com/abc/"));
+        assert!(!wants_ytdlp("https://www.kuaishou.com/short-video/abc"));
+        assert!(!wants_ytdlp("https://v.douyinvod.com/play/a.mp4"));
+    }
+
+    #[test]
     fn empty_src_falls_back_to_the_page() {
         let got = grab_target("https://www.bilibili.com/video/BV1xx411c7mD", "", true).unwrap();
         assert!(got.contains("bilibili.com/video/BV1xx411c7mD"), "{got}");
@@ -4172,6 +4741,7 @@ mod resume_tests {
             gid: None,
             sel: None,
             added_at: now(),
+            decode_key: None,
         };
         let engine = test_engine(&dir, task);
 

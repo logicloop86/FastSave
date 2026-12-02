@@ -10,14 +10,14 @@
   let hideTimer = 0;
   let lastHit = 0;
 
-  // 视频站点：页面里抓到的纯音频（点赞音效、背景乐）不能当视频下，交页面地址让主程序解析
-  const VIDEO_SITES = ['youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'douyin.com', 'iesdouyin.com',
-    'vimeo.com', 'twitter.com', 'x.com', 'instagram.com', 'facebook.com', 'tiktok.com', 'twitch.tv',
-    'dailymotion.com', 'weibo.com', 'ixigua.com', 'kuaishou.com'];
-  // 这些站点 yt-dlp 解析得动、还能拿到音画合并的清晰度：页面地址比单轨媒体流靠谱
-  // （YouTube/B 站嗅到的 googlevideo/upos 往往只有视频没有音轨，下下来是无声的）
-  const PAGE_FIRST = ['youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'vimeo.com', 'twitch.tv',
-    'twitter.com', 'x.com', 'dailymotion.com'];
+  // 这些站点把页面地址交给 yt-dlp。播放器里的 CDN 地址经常只有画面、没有声音，或者只是预览。
+  const PAGE_FIRST = ['youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv', 'douyin.com', 'iesdouyin.com',
+    'xiaohongshu.com', 'xhslink.com', 'ixigua.com', 'weibo.com', 'tiktok.com', 'vimeo.com', 'twitch.tv',
+    'twitter.com', 'x.com', 'instagram.com', 'facebook.com', 'dailymotion.com', 'acfun.cn', 'douyu.com',
+    'huya.com', 'youku.com', 'iqiyi.com', 'v.qq.com', 'sohu.com', 'pearvideo.com', 'cctv.com'];
+  // 微信视频号和快手还没有页面提取器，只能抓正在播放的地址。
+  const SNIFF_SITES = ['kuaishou.com', 'gifshow.com', 'weixin.qq.com'];
+  const VIDEO_SITES = PAGE_FIRST.concat(SNIFF_SITES);
 
   function hostIn(list) {
     const h = (location.hostname || '').toLowerCase();
@@ -25,6 +25,7 @@
   }
   function onVideoSite() { return hostIn(VIDEO_SITES); }
   function onPageFirstSite() { return hostIn(PAGE_FIRST); }
+  function onSniffSite() { return hostIn(SNIFF_SITES); }
 
   // 记录页面里创建的所有 shadow root（很多播放器把 <video> 藏在里面）
   try {
@@ -91,6 +92,12 @@
     } catch (e) { return null; }
   }
 
+  window.addEventListener('message', event => {
+    const data = event.data;
+    if (!data || data.source !== 'fastsave-wx' || !data.url || !data.decodeKey) return;
+    chrome.runtime.sendMessage({ type: 'wx-key', url: data.url, decodeKey: String(data.decodeKey) }).catch(() => {});
+  });
+
   function protocolUrl(target) {
     if (!target) return 'fastsave://open';
     const query = new URLSearchParams({
@@ -98,6 +105,7 @@
       src: target.src || '',
       title: (target.title || '').slice(0, 500),
       prefer: target.prefer === 'src' ? 'src' : '',
+      decodeKey: target.decodeKey || '',
     });
     return 'fastsave://grab?' + query.toString();
   }
@@ -127,26 +135,31 @@
         return;
       }
       const pageFirst = youtube || onPageFirstSite();
-      const source = !pageFirst && video ? pickSource(video) : '';
       const windows = /^win/i.test(navigator.userAgentData?.platform || navigator.platform);
-      const target = { pageUrl: page, src: source, title };
-      if (windows) {
+      if (pageFirst) {
+        const target = { pageUrl: page, src: '', title };
         // 在原始点击事件内请求打开协议，保留浏览器所需的用户手势。
-        launchApp(pageFirst || source ? target : null);
-        if (pageFirst || source) {
-          chrome.runtime.sendMessage({ type: 'grab', ...target }).catch(() => {});
-          toast('已交给 FastSave');
-          return;
-        }
+        if (windows) launchApp(target);
+        const result = await chrome.runtime.sendMessage({ type: 'grab', ...target, waitForApp: windows });
+        if (result?.ok) toast(windows && !result ? '已交给 FastSave' : '已交给 FastSave 解析');
+        else if (windows) toast('已请求打开 FastSave。若没有弹出，请在浏览器提示里允许打开 FastSave');
+        else toast(result?.error || '连不上 FastSave，请确认程序已安装并允许浏览器打开它');
+        return;
       }
-      if (!pageFirst && !source) {
-        const media = await bestMedia();
-        if (media && !(media.kind === 'audio' && (video || onVideoSite()))) {
-          target.src = media.url;
-        }
+      // 快手、微信视频号：页面链接不能解析，改用已经嗅到的播放地址。
+      let source = '';
+      const media = await bestMedia();
+      if (media && !(media.kind === 'audio' && (video || onVideoSite()))) source = media.url;
+      if (!source && video) source = pickSource(video);
+      if (!source) {
+        toast(onSniffSite() ? '请先播放视频，再点下载。这类网站要抓正在播放的地址' : '没有找到可下载的视频');
+        return;
       }
-      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target, waitForApp: windows });
-      if (result?.ok) toast('已交给 FastSave 解析');
+      const target = { pageUrl: page, src: source, title, prefer: 'src', decodeKey: (media && media.decodeKey) || '' };
+      if (windows) launchApp(target);
+      const result = await chrome.runtime.sendMessage({ type: 'grab', ...target, launch: !windows, waitForApp: true });
+      if (result?.ok) toast('已交给 FastSave 下载');
+      else if (windows) toast('已请求打开 FastSave。若没有弹出，请在浏览器提示里允许打开 FastSave');
       else toast(result?.error || '连不上 FastSave，请确认程序已安装并允许浏览器打开它');
     } catch (error) {
       toast('无法交给 FastSave，请确认程序已安装并允许浏览器打开它');

@@ -35,6 +35,8 @@
       "../extension/manifest.json": "extension/manifest.json",
       "../extension/bg.js": "extension/bg.js",
       "../extension/content.js": "extension/content.js",
+      "../extension/wx-hook.js": "extension/wx-hook.js",
+      "../extension/wx-bridge.js": "extension/wx-bridge.js",
       "../extension/overlay.css": "extension/overlay.css"
     },
     "icon": [
