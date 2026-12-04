@@ -289,15 +289,26 @@ function statusText(t) {
   }[t.status] || '';
 }
 
+function taskSize(t) {
+  return t.total > 0 ? t.total : (t.done > 0 ? t.done : null);
+}
+
+function taskEta(t) {
+  return (t.status === 'active' || t.status === 'merging') && !t.totalEstimated &&
+    t.total > (t.done || 0) && t.speed > 0 ? (t.total - (t.done || 0)) / t.speed : null;
+}
+
 function rowMetrics(t) {
   const progress = pct(t);
   const moving = t.status === 'active' || t.status === 'merging';
   const done = t.status === 'done';
+  const size = taskSize(t);
+  const seconds = taskEta(t);
   return {
-    size: t.total ? bytes(t.total) : (t.done ? bytes(t.done) : '—'),
+    size: size === null ? '—' : bytes(size),
     status: statusText(t),
     speed: moving ? speed(t.speed || 0) : '',
-    eta: moving && !t.totalEstimated && t.total > (t.done || 0) && t.speed ? eta(t.total - t.done, t.speed) : '',
+    eta: seconds === null ? '' : eta(seconds, 1),
     pct: done ? '100%' : (progress !== null ? totalPctLabel(progress) : ''),
     width: (done ? 100 : (progress ?? 0)).toFixed(2) + '%',
     now: done ? '100' : (progress !== null ? progress.toFixed(1) : ''),
@@ -393,14 +404,32 @@ function taskHTML(t) {
 }
 
 function paintTaskList(list, visible) {
-  list.innerHTML = visible.map(t => taskHTML(t)).join('');
-  taskNodes = new Map();
-  visible.forEach((t, i) => {
-    const n = list.children[i];
-    if (!n) return;
-    n.dataset.sig = taskBaseSig(t);
-    taskNodes.set(t.id, n);
+  const wanted = new Set(visible.map(task => task.id));
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  for (const [id, node] of taskNodes) {
+    if (!wanted.has(id)) {
+      node.remove();
+      taskNodes.delete(id);
+    }
+  }
+  const template = document.createElement('template');
+  visible.forEach((task, index) => {
+    let node = taskNodes.get(task.id);
+    if (node) {
+      node = patchTaskNode(node, task);
+    } else {
+      template.innerHTML = taskHTML(task).trim();
+      node = template.content.firstElementChild;
+      node.dataset.sig = taskBaseSig(task);
+      taskNodes.set(task.id, node);
+    }
+    const before = list.children[index] ?? null;
+    if (node !== before) {
+      if (node.parentElement === list && list.moveBefore) list.moveBefore(node, before);
+      else list.insertBefore(node, before);
+    }
   });
+  if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
   taskOrderKey = visible.map(t => t.id).join('\u0001');
 }
 
@@ -447,6 +476,19 @@ function selectedTask() {
   return state.tasks.find(t => t.id === state.selectedId && t.status !== 'removed') || null;
 }
 
+const taskNameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+const taskStatusOrder = ['active', 'merging', 'waiting', 'paused', 'error', 'done', 'file-deleted'];
+const taskSortKeys = {
+  name: t => t.name || null,
+  size: taskSize,
+  status: t => taskStatusOrder.includes(t.status) ? taskStatusOrder.indexOf(t.status) : null,
+  progress: t => t.status === 'done' ? 100 : pct(t),
+  speed: t => (t.status === 'active' || t.status === 'merging') && t.speed > 0 ? t.speed : null,
+  eta: taskEta,
+};
+const descendingFirst = new Set(['size', 'progress', 'speed']);
+let taskSort = null;
+
 function filteredTasks() {
   let list = liveTasks();
   if (state.view === 'downloading') list = list.filter(t => ['active', 'waiting', 'merging', 'paused'].includes(t.status));
@@ -456,7 +498,39 @@ function filteredTasks() {
     const q = state.query.toLowerCase();
     list = list.filter(t => (t.name || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q));
   }
-  return list;
+  if (!taskSort) return list;
+  const key = taskSortKeys[taskSort.key];
+  const direction = taskSort.direction === 'asc' ? 1 : -1;
+  return list.sort((left, right) => {
+    const a = key(left);
+    const b = key(right);
+    if (a === null || b === null) return Number(a === null) - Number(b === null);
+    return direction * (typeof a === 'string' ? taskNameOrder.compare(a, b) : a - b);
+  });
+}
+
+function bindTaskSorting() {
+  const header = document.querySelector('#viewQueue .sheet-head');
+  header.addEventListener('click', event => {
+    const button = event.target.closest('[data-task-sort]');
+    if (!button) return;
+    const key = button.dataset.taskSort;
+    const first = descendingFirst.has(key) ? 'desc' : 'asc';
+    if (taskSort?.key !== key) taskSort = { key, direction: first };
+    else if (taskSort.direction === first) taskSort.direction = first === 'asc' ? 'desc' : 'asc';
+    else taskSort = null;
+    for (const item of header.querySelectorAll('[data-task-sort]')) {
+      const direction = item === button && taskSort ? taskSort.direction : '';
+      item.dataset.direction = direction;
+      const label = item.textContent;
+      item.setAttribute('aria-label', direction
+        ? label + (direction === 'asc' ? '，当前升序' : '，当前降序')
+        : label + '，点击排序');
+      item.title = direction ? item.getAttribute('aria-label') : label + '排序';
+    }
+    document.getElementById('body').scrollTop = 0;
+    renderTasks();
+  });
 }
 
 function renderCounts() {
@@ -1510,6 +1584,7 @@ function bindDesktopContextMenu() {
 
 function bindEvents() {
   bindDesktopContextMenu();
+  bindTaskSorting();
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
   if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
 

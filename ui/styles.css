@@ -496,12 +496,22 @@ body:not(.win) .win-ctrls { display: none; }
   min-width: 0;
   width: 100%;
 }
-.sheet-head > span {
+.sheet-head > span,
+.sheet-head > .task-sort {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.sheet-head > .task-sort {
+  display: block; min-height: 27px; padding: 2px 0;
+  text-align: left; color: inherit; font: inherit; border-radius: 4px;
+}
+.task-sort::after { content: '↕'; margin-left: 4px; color: #58718d; font-size: 10px; }
+.task-sort[data-direction="asc"]::after { content: '↑'; }
+.task-sort[data-direction="desc"]::after { content: '↓'; }
+.task-sort:hover, .task-sort[data-direction="asc"], .task-sort[data-direction="desc"] { color: #164f89; }
+.task-sort:focus-visible { outline: 2px solid #1463b0; outline-offset: -2px; }
 .sheet-head {
   height: 36px; flex: 0 0 auto;
   background: #f7f8fa;
