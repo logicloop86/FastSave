@@ -19,6 +19,11 @@
       <span class="ver" id="brandVersion">v0.4.0</span>
     </div>
     <div class="top-spacer"></div>
+    <a class="top-repo" id="topRepo" href="https://github.com/logicloop86/FastSave" target="_blank"
+       rel="noopener noreferrer" aria-label="GitHub 开源仓库" title="在浏览器打开 FastSave 开源仓库">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8.5 6-6 6 6 6M15.5 6l6 6-6 6M14 4l-4 16"/></svg>
+      <span>开源代码</span>
+    </a>
     <button class="icon-btn top-ico" id="btnClip2" title="剪贴板历史" data-tip="剪贴板历史">
       <svg viewBox="0 0 24 24" class="ico"><rect x="5.2" y="3.8" width="13.6" height="16.6" rx="2.8"/><path d="M9.2 3.8V2.9a1 1 0 0 1 1-1h3.6a1 1 0 0 1 1 1v0.9"/><path d="M8.6 8.8h6.8M8.6 12.2h6.8M8.6 15.6h4.2"/></svg>
     </button>
@@ -141,12 +146,12 @@
         </div>
         <section class="sheet">
           <div class="sheet-head">
-            <span>名称</span>
-            <span>大小</span>
-            <span>状态</span>
-            <span>进度</span>
-            <span class="c-speed">速度</span>
-            <span class="c-eta">剩余时间</span>
+            <button class="task-sort c-name" type="button" data-task-sort="name">名称</button>
+            <button class="task-sort c-size" type="button" data-task-sort="size">大小</button>
+            <button class="task-sort c-status" type="button" data-task-sort="status">状态</button>
+            <button class="task-sort c-prog" type="button" data-task-sort="progress">进度</button>
+            <button class="task-sort c-speed" type="button" data-task-sort="speed">速度</button>
+            <button class="task-sort c-eta" type="button" data-task-sort="eta">剩余时间</button>
             <span>操作</span>
           </div>
           <div class="qc-body" id="body">

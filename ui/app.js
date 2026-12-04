@@ -289,15 +289,26 @@ function statusText(t) {
   }[t.status] || '';
 }
 
+function taskSize(t) {
+  return t.total > 0 ? t.total : (t.done > 0 ? t.done : null);
+}
+
+function taskEta(t) {
+  return (t.status === 'active' || t.status === 'merging') && !t.totalEstimated &&
+    t.total > (t.done || 0) && t.speed > 0 ? (t.total - (t.done || 0)) / t.speed : null;
+}
+
 function rowMetrics(t) {
   const progress = pct(t);
   const moving = t.status === 'active' || t.status === 'merging';
   const done = t.status === 'done';
+  const size = taskSize(t);
+  const seconds = taskEta(t);
   return {
-    size: t.total ? bytes(t.total) : (t.done ? bytes(t.done) : '—'),
+    size: size === null ? '—' : bytes(size),
     status: statusText(t),
     speed: moving ? speed(t.speed || 0) : '',
-    eta: moving && !t.totalEstimated && t.total > (t.done || 0) && t.speed ? eta(t.total - t.done, t.speed) : '',
+    eta: seconds === null ? '' : eta(seconds, 1),
     pct: done ? '100%' : (progress !== null ? totalPctLabel(progress) : ''),
     width: (done ? 100 : (progress ?? 0)).toFixed(2) + '%',
     now: done ? '100' : (progress !== null ? progress.toFixed(1) : ''),
@@ -352,21 +363,22 @@ const rowPrimaryActions = {
   done: ['open_task_file', 'doc', '打开文件'],
   'file-deleted': ['redownload_task', 'download', '重新下载'],
 };
-const rowFolderAction = ['open_task_dir', 'folder', '打开所在文件夹'];
-const rowRemoveAction = ['remove_task', 'trash', '移到回收站'];
+const rowFolderAction = ['open_task_dir', 'folder', '打开所在文件夹', '目录'];
 const busyTaskActions = new Set();
 
 function rowActions(t) {
-  return [rowPrimaryActions[t.status], rowFolderAction, rowRemoveAction].filter(Boolean);
+  return [rowPrimaryActions[t.status], rowFolderAction].filter(Boolean);
 }
 
 function rowActionsHTML(t) {
-  return rowActions(t).map(([command, icon, label]) =>
-    `<button type="button" class="icon-btn${command === 'remove_task' ? ' danger' : ''}"
-        data-task-action="${command}" title="${label}" aria-label="${label}">
-        ${ICON[icon]}
+  const primary = rowActions(t).map(([command, icon, label, shortLabel]) =>
+    `<button type="button" class="row-action" data-task-action="${command}"
+        title="${label}" aria-label="${label}">
+        <span aria-hidden="true">${ICON[icon]}</span><span>${shortLabel || label}</span>
       </button>`
   ).join('');
+  return primary + `<button type="button" class="row-action" data-task-more
+      aria-haspopup="menu" aria-expanded="false" aria-controls="taskContextMenu" title="更多任务操作">更多</button>`;
 }
 
 function taskHTML(t) {
@@ -393,14 +405,32 @@ function taskHTML(t) {
 }
 
 function paintTaskList(list, visible) {
-  list.innerHTML = visible.map(t => taskHTML(t)).join('');
-  taskNodes = new Map();
-  visible.forEach((t, i) => {
-    const n = list.children[i];
-    if (!n) return;
-    n.dataset.sig = taskBaseSig(t);
-    taskNodes.set(t.id, n);
+  const wanted = new Set(visible.map(task => task.id));
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  for (const [id, node] of taskNodes) {
+    if (!wanted.has(id)) {
+      node.remove();
+      taskNodes.delete(id);
+    }
+  }
+  const template = document.createElement('template');
+  visible.forEach((task, index) => {
+    let node = taskNodes.get(task.id);
+    if (node) {
+      node = patchTaskNode(node, task);
+    } else {
+      template.innerHTML = taskHTML(task).trim();
+      node = template.content.firstElementChild;
+      node.dataset.sig = taskBaseSig(task);
+      taskNodes.set(task.id, node);
+    }
+    const before = list.children[index] ?? null;
+    if (node !== before) {
+      if (node.parentElement === list && list.moveBefore) list.moveBefore(node, before);
+      else list.insertBefore(node, before);
+    }
   });
+  if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
   taskOrderKey = visible.map(t => t.id).join('\u0001');
 }
 
@@ -447,6 +477,19 @@ function selectedTask() {
   return state.tasks.find(t => t.id === state.selectedId && t.status !== 'removed') || null;
 }
 
+const taskNameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+const taskStatusOrder = ['active', 'merging', 'waiting', 'paused', 'error', 'done', 'file-deleted'];
+const taskSortKeys = {
+  name: t => t.name || null,
+  size: taskSize,
+  status: t => taskStatusOrder.includes(t.status) ? taskStatusOrder.indexOf(t.status) : null,
+  progress: t => t.status === 'done' ? 100 : pct(t),
+  speed: t => (t.status === 'active' || t.status === 'merging') && t.speed > 0 ? t.speed : null,
+  eta: taskEta,
+};
+const descendingFirst = new Set(['size', 'progress', 'speed']);
+let taskSort = null;
+
 function filteredTasks() {
   let list = liveTasks();
   if (state.view === 'downloading') list = list.filter(t => ['active', 'waiting', 'merging', 'paused'].includes(t.status));
@@ -456,7 +499,39 @@ function filteredTasks() {
     const q = state.query.toLowerCase();
     list = list.filter(t => (t.name || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q));
   }
-  return list;
+  if (!taskSort) return list;
+  const key = taskSortKeys[taskSort.key];
+  const direction = taskSort.direction === 'asc' ? 1 : -1;
+  return list.sort((left, right) => {
+    const a = key(left);
+    const b = key(right);
+    if (a === null || b === null) return Number(a === null) - Number(b === null);
+    return direction * (typeof a === 'string' ? taskNameOrder.compare(a, b) : a - b);
+  });
+}
+
+function bindTaskSorting() {
+  const header = document.querySelector('#viewQueue .sheet-head');
+  header.addEventListener('click', event => {
+    const button = event.target.closest('[data-task-sort]');
+    if (!button) return;
+    const key = button.dataset.taskSort;
+    const first = descendingFirst.has(key) ? 'desc' : 'asc';
+    if (taskSort?.key !== key) taskSort = { key, direction: first };
+    else if (taskSort.direction === first) taskSort.direction = first === 'asc' ? 'desc' : 'asc';
+    else taskSort = null;
+    for (const item of header.querySelectorAll('[data-task-sort]')) {
+      const direction = item === button && taskSort ? taskSort.direction : '';
+      item.dataset.direction = direction;
+      const label = item.textContent;
+      item.setAttribute('aria-label', direction
+        ? label + (direction === 'asc' ? '，当前升序' : '，当前降序')
+        : label + '，点击排序');
+      item.title = direction ? item.getAttribute('aria-label') : label + '排序';
+    }
+    document.getElementById('body').scrollTop = 0;
+    renderTasks();
+  });
 }
 
 function renderCounts() {
@@ -1392,16 +1467,8 @@ function desktopMenuItems(task) {
     ['add', '添加下载链接'],
     ['open_download_dir', '打开下载目录'],
   ];
-  const byStatus = {
-    active: ['pause_task', '暂停下载'],
-    paused: ['resume_task', '继续下载'],
-    error: ['resume_task', '重试下载'],
-    done: ['open_task_file', '打开文件'],
-    'file-deleted': ['redownload_task', '重新下载'],
-  };
   return [
-    byStatus[task.status],
-    ['open_task_dir', '打开所在文件夹'],
+    ...rowActions(task).map(([command, , label]) => [command, label]),
     task.url && ['copy', '复制下载链接'],
     ['remove_task', '移到回收站'],
   ].filter(Boolean);
@@ -1413,24 +1480,33 @@ function bindDesktopContextMenu() {
   const editable = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
   let taskId = null;
   let previousFocus = null;
+  let moreButton = null;
 
   function close(restoreFocus = false) {
     if (menu.classList.contains('hidden')) return;
     menu.classList.add('hidden');
+    moreButton?.setAttribute('aria-expanded', 'false');
+    moreButton = null;
     if (restoreFocus && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
   }
 
-  function show(target, x, y) {
+  function show(target, x, y, trigger = null) {
+    close();
     const row = target.closest('.task');
     const task = row && liveTasks().find(item => item.id === row.dataset.id);
-    previousFocus = row || document.activeElement;
+    if (trigger && !task) return;
+    moreButton = trigger;
+    moreButton?.setAttribute('aria-expanded', 'true');
+    previousFocus = trigger || row || document.activeElement;
     taskId = task?.id || null;
     if (task) {
       state.selectedId = task.id;
       body.querySelectorAll('.task').forEach(item => item.classList.toggle('sel', item === row));
       syncActions();
     }
-    menu.replaceChildren(...desktopMenuItems(task).map(([command, label]) => {
+    const items = desktopMenuItems(task).filter(([command]) =>
+      !trigger || !row.querySelector(`[data-task-action="${command}"]`)?.getClientRects().length);
+    menu.replaceChildren(...items.map(([command, label]) => {
       const item = document.createElement('button');
       item.type = 'button';
       item.tabIndex = -1;
@@ -1455,6 +1531,13 @@ function bindDesktopContextMenu() {
       const rect = event.target.getBoundingClientRect();
       show(event.target, rect.left, rect.bottom);
     }
+  });
+  body.addEventListener('click', event => {
+    const trigger = event.target.closest('[data-task-more]');
+    if (!trigger) return;
+    if (trigger === moreButton) { close(true); return; }
+    const rect = trigger.getBoundingClientRect();
+    show(trigger, rect.left, rect.bottom + 2, trigger);
   });
   body.addEventListener('keydown', event => {
     if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
@@ -1501,7 +1584,7 @@ function bindDesktopContextMenu() {
     }
   });
   document.addEventListener('pointerdown', event => {
-    if (!menu.contains(event.target)) close();
+    if (!menu.contains(event.target) && !moreButton?.contains(event.target)) close();
   });
   body.addEventListener('scroll', () => close());
   window.addEventListener('blur', () => close());
@@ -1510,6 +1593,7 @@ function bindDesktopContextMenu() {
 
 function bindEvents() {
   bindDesktopContextMenu();
+  bindTaskSorting();
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
   if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
 
@@ -1672,7 +1756,7 @@ function bindEvents() {
     }
   });
   taskList.addEventListener('dblclick', async e => {
-    if (e.target.closest('[data-task-action]')) return;
+    if (e.target.closest('.row-actions')) return;
     const row = e.target.closest('.task');
     if (!row) return;
     const t = state.tasks.find(x => x.id === row.dataset.id);

@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-与-macos-兼容性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.5**。
+一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.6**。
 
 它把三件事放进同一个窗口：**直链多线程分片下载**、**视频站点解析下载**、**浏览器资源嗅探**。界面是一张下载任务表：自绘标题栏下面是工具栏，左边是类别和分类，中间列出名称、大小、状态、进度、速度和剩余时间。底部状态栏显示任务数、总速度、下载目录和剩余空间。
 
@@ -60,8 +60,8 @@
 
 | 平台 | 安装包 | 体积 | 系统要求 |
 | --- | --- | --- | --- |
-| Windows 10 / 11（x64） | `FastSave_0.4.5_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
-| macOS（Apple Silicon + Intel） | `FastSave_0.4.5_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
+| Windows 10 / 11（x64） | `FastSave_0.4.6_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS（Apple Silicon + Intel） | `FastSave_0.4.6_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
 
 **Windows 安装**
 
@@ -202,7 +202,7 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ```
 ┌ 标题栏 ───────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.5                                              剪贴板  ─ □ ✕ │
+│ FastSave v0.4.6                                              剪贴板  ─ □ ✕ │
 ├ 工具栏 ───────────────────────────────────────────────────────────────────┤
 │ 添加 URL  恢复  暂停  全部暂停 │ 删除  打开  打开文件夹  清空 │ 选项   搜索 │
 ├ 左侧 ──────────┬ 任务表 ──────────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.5_x64-setup.exe` | 当前用户 / 所有用户二选一 |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.5_universal.dmg` | 通用磁盘映像 |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.6_x64-setup.exe` | 当前用户 / 所有用户二选一 |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.6_universal.dmg` | 通用磁盘映像 |
 
 `.github/workflows/release.yml` 在推送 `v*` 标签或手动指定标签时，分别构建 Windows 与 macOS，并校验：
 
@@ -511,7 +511,13 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## 更新日志
 
-### v0.4.5（当前）
+### v0.4.6（当前）
+
+- 在标题栏恢复 GitHub 开源仓库入口。
+- 下载列表支持按名称、大小、状态、进度、速度和剩余时间排序。
+- 行内常用操作显示文字，复制链接和回收站操作放入「更多」。
+
+### v0.4.5
 
 - 新建下载窗口在较小尺寸下保留操作按钮，按顺序处理来自浏览器和剪贴板的链接。
 - 解码 HTTP 下载的中文文件名，并识别返回 HTML 的网盘分享页。
