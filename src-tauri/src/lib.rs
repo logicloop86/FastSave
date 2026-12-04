@@ -72,6 +72,8 @@ pub struct Task {
     #[serde(default)]
     output_file: Option<PathBuf>,
     #[serde(default)]
+    http_output_name: Option<String>,
+    #[serde(default)]
     connection_limit: Option<u32>,
     /// 带明确画质的下载使用独立文件名，避免与同一视频的其他画质共用断点。
     #[serde(default)]
@@ -636,7 +638,7 @@ async fn rpc(engine: &Engine, method: &str, params: Value) -> Result<Value, Stri
     Ok(data.get("result").cloned().unwrap_or(Value::Null))
 }
 
-async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>, pause: bool) -> Result<String, String> {
+async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&str>, pause: bool, output_name: Option<&str>) -> Result<String, String> {
     // 每个任务按当前「连接数」设置切片，8 连接就是 8 个分片
     let threads = conn_count(engine.settings.lock().unwrap().threads);
     let mut opts = json!({
@@ -647,6 +649,9 @@ async fn aria_add_uri(engine: &Engine, url: &str, dir: &str, referer: Option<&st
         "continue": "true",
         "user-agent": BROWSER_UA,
     });
+    if let Some(name) = output_name {
+        opts["out"] = json!(name);
+    }
     let referer = referer.filter(|r| !r.is_empty()).or_else(|| playback_referer(url));
     if let Some(r) = referer {
         opts["referer"] = json!(r);
@@ -674,6 +679,7 @@ struct Probe {
     ranges: bool,
     name: Option<String>,
     content_type: Option<String>,
+    url_name: Option<String>,
 }
 
 async fn probe(url: &str) -> Option<Probe> {
@@ -683,7 +689,7 @@ async fn probe(url: &str) -> Option<Probe> {
         .danger_accept_invalid_certs(true)
         .build()
         .ok()?;
-    let mut probe = Probe { len: 0, ranges: false, name: None, content_type: None };
+    let mut probe = Probe { len: 0, ranges: false, name: None, content_type: None, url_name: None };
     let mut found = false;
     if let Ok(res) = with_playback(client.head(url), url).send().await {
         found = res.status().is_success();
@@ -702,9 +708,10 @@ async fn probe(url: &str) -> Option<Probe> {
         probe.name = res
             .headers()
             .get("content-disposition")
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             .and_then(disposition_name);
         if found {
+            probe.url_name = response_url_name(res.url());
             probe.content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
         }
         if found && probe.len > 0 && probe.ranges {
@@ -713,17 +720,18 @@ async fn probe(url: &str) -> Option<Probe> {
     }
     // HEAD 不给长度时用 Range: bytes=0-0 探一次
     if !found {
-        probe = Probe { len: 0, ranges: false, name: None, content_type: None };
+        probe = Probe { len: 0, ranges: false, name: None, content_type: None, url_name: None };
     }
     let Ok(res) = with_playback(client.get(url).header("Range", "bytes=0-0"), url).send().await else {
         return found.then_some(probe);
     };
     if res.status().is_success() {
         found = true;
+        probe.url_name = response_url_name(res.url()).or(probe.url_name);
         if let Some(content_type) = res.headers().get("content-type").and_then(|v| v.to_str().ok()) {
             probe.content_type = Some(content_type.to_string());
         }
-        if let Some(name) = res.headers().get("content-disposition").and_then(|v| v.to_str().ok()).and_then(disposition_name) {
+        if let Some(name) = res.headers().get("content-disposition").and_then(|v| std::str::from_utf8(v.as_bytes()).ok()).and_then(disposition_name) {
             probe.name = Some(name);
         }
     }
@@ -750,41 +758,105 @@ async fn probe(url: &str) -> Option<Probe> {
     }
 }
 
-fn disposition_name(v: &str) -> Option<String> {
-    for part in v.split(';') {
-        let p = part.trim();
-        if let Some(rest) = p.strip_prefix("filename*=") {
-            let r = rest.trim_matches('"');
-            let r = r.splitn(2, "''").last().unwrap_or(r);
-            if let Ok(decoded) = percent_decode(r) {
-                return Some(decoded);
+fn disposition_name(value: &str) -> Option<String> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut fallback = None;
+    for part in value.split(|ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == ';' && !quoted {
+            return true;
+        }
+        false
+    }).skip(1) {
+        let Some((key, raw)) = part.split_once('=') else { continue };
+        let key = key.trim();
+        let raw = raw.trim().trim_matches('"');
+        if key.eq_ignore_ascii_case("filename*") {
+            if let Some((charset, _, encoded)) = extended_filename_parts(raw) {
+                let decoded = if charset.eq_ignore_ascii_case("UTF-8") {
+                    percent_decode(encoded)
+                } else if charset.eq_ignore_ascii_case("ISO-8859-1") {
+                    percent_bytes(encoded).map(|bytes| bytes.into_iter().map(char::from).collect())
+                } else {
+                    None
+                };
+                if let Some(name) = decoded.as_deref().and_then(safe_http_name) {
+                    return Some(name);
+                }
             }
+        } else if key.eq_ignore_ascii_case("filename") && fallback.is_none() {
+            fallback = safe_http_name(&decoded_http_name(raw));
         }
-        if let Some(rest) = p.strip_prefix("filename=") {
-            return Some(rest.trim_matches('"').to_string());
+    }
+    fallback
+}
+
+fn extended_filename_parts(raw: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = raw.splitn(3, '\'');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+fn percent_bytes(s: &str) -> Option<Vec<u8>> {
+    let mut bytes = s.bytes();
+    let mut out = Vec::with_capacity(s.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(byte);
         }
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    String::from_utf8(percent_bytes(s)?).ok()
+}
+
+fn decoded_http_name(raw: &str) -> String {
+    percent_decode(raw).unwrap_or_else(|| raw.to_owned())
+}
+
+fn safe_http_name(raw: &str) -> Option<String> {
+    let name = file_base(raw)
+        .chars()
+        .map(|ch| if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { ch })
+        .collect::<String>();
+    let name = name.trim().trim_end_matches('.');
+    if name.is_empty() {
+        return None;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.ends_with(['1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³']);
+    Some(if reserved { format!("_{name}") } else { name.to_string() })
+}
+
+fn response_url_name(url: &reqwest::Url) -> Option<String> {
+    let segment = url.path_segments()?.next_back()?;
+    if segment.contains('%') {
+        return safe_http_name(&decoded_http_name(segment));
     }
     None
 }
 
-fn percent_decode(s: &str) -> Result<String, ()> {
-    let bytes = s.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v as char);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if out.is_empty() { Err(()) } else { Ok(out) }
+fn is_unattached_html(probe: &Probe, url: &str) -> bool {
+    let mime = probe.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+    let html = mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml");
+    html && probe.name.is_none() && !matches!(ext_of(url).as_str(), "html" | "htm" | "xhtml")
 }
+
+const SHARE_PAGE_HINT: &str = "这个链接打开的是网页，请在网盘页面点击下载，或把文件的实际下载链接交给 FastSave。";
 
 /// 一条文件真正并发的连接数：最少 2 条（设置里填 1 也不再用单连接慢慢爬），上限 16 条
 fn conn_count(threads: u32) -> u32 {
@@ -2107,10 +2179,10 @@ async fn sync_tasks(engine: &Arc<Engine>) {
                         t.output_file = Some(path.to_path_buf());
                         changed = true;
                     }
-                    let name = base_name(p);
+                    let name = file_base(p);
                     if !name.is_empty() {
                         t.name = name.clone();
-                        let ext = ext_of(&name);
+                        let ext = ext_of_file(&name);
                         let (kind, fmt) = kind_of_ext(&ext);
                         t.kind = kind.to_string();
                         t.fmt = fmt;
@@ -2229,6 +2301,7 @@ async fn add_task_impl(
         total_estimated: !use_aria,
         current_media_file: None,
         output_file: None,
+        http_output_name: None,
         connection_limit: meta.connection_limit.map(conn_count),
         label_video_output: !use_aria && sel.is_some(),
         youtube_fragments: !use_aria && is_youtube_host(&host_of(url)),
@@ -2294,16 +2367,17 @@ async fn add_task_impl(
             let mut segs: Vec<Segment> = Vec::new();
             let mut total_len = 0u64;
             if let Some(p) = probe(url).await {
+                if is_unattached_html(&p, url) {
+                    return Err(SHARE_PAGE_HINT.into());
+                }
+                if let Some(name) = p.name.or(p.url_name) {
+                    let (kind, fmt) = kind_of_ext(&ext_of_file(&name));
+                    task.http_output_name = Some(name.clone());
+                    task.name = name;
+                    task.kind = kind.into();
+                    task.fmt = fmt;
+                }
                 if p.ranges && p.len > 0 {
-                    if let Some(fname) = p.name.clone() {
-                        if !fname.is_empty() {
-                            task.name = fname.clone();
-                            let e = ext_of(&fname);
-                            let (k, f) = kind_of_ext(&e);
-                            task.kind = k.to_string();
-                            task.fmt = f;
-                        }
-                    }
                     let n = slice_count(p.len, threads);
                     for i in 0..n {
                         let start = p.len * i as u64 / n as u64;
@@ -2328,7 +2402,7 @@ async fn add_task_impl(
                 task.total = total_len;
                 task.source = "fast".into();
             } else {
-                let gid = aria_add_uri(engine, url, &dir, None, !start).await?;
+                let gid = aria_add_uri(engine, url, &dir, None, !start, task.http_output_name.as_deref()).await?;
                 task.gid = Some(gid.clone());
                 task.id = gid;
                 task.source = "aria".into();
@@ -2438,7 +2512,7 @@ async fn redownload_task(state: State<'_, Arc<Engine>>, id: String) -> Result<()
         let result = if previous.url.starts_with("magnet:") || ext_of(&previous.url) == "torrent" {
             aria_add_torrent(&state, &previous.url, &previous.dir, false).await
         } else {
-            aria_add_uri(&state, &previous.url, &previous.dir, None, false).await
+            aria_add_uri(&state, &previous.url, &previous.dir, None, false, previous.http_output_name.as_deref()).await
         };
         let gid = match result {
             Ok(gid) => gid,
@@ -2522,14 +2596,20 @@ async fn resume_task(state: State<'_, Arc<Engine>>, id: String) -> Result<(), St
             });
         } else {
             // 应用重启后 aria2 的 gid 已失效：重新入队，--continue=true 会按已有文件体积续传
-            let (url, dir) = {
+            let (url, dir, output_name) = {
                 let tasks = state.tasks.lock().unwrap();
                 match tasks.iter().find(|t| t.id == id) {
-                    Some(t) => (t.url.clone(), t.dir.clone()),
+                    Some(t) => (t.url.clone(), t.dir.clone(), t.http_output_name.as_ref().map(|name| {
+                        t.output_file.as_deref().and_then(Path::file_name).and_then(|part| part.to_str()).unwrap_or(name).to_owned()
+                    })),
                     None => return Err("任务不存在".into()),
                 }
             };
-            let new_gid = aria_add_uri(&state, &url, &dir, None, false).await.map_err(|e| {
+            let new_gid = if url.starts_with("magnet:") || ext_of(&url) == "torrent" {
+                aria_add_torrent(&state, &url, &dir, false).await
+            } else {
+                aria_add_uri(&state, &url, &dir, None, false, output_name.as_deref()).await
+            }.map_err(|e| {
                 format!("引擎里已找不到该任务，重新入队失败：{e}")
             })?;
             update_task(&state, &id, |t| {
@@ -3129,26 +3209,28 @@ async fn analyze_url(state: State<'_, Arc<Engine>>, url: String) -> Result<Analy
 
     let ext = ext_of(&url);
     let (kind, fmt) = kind_of_ext(&ext);
-    let mut name = base_name(&url);
+    let raw_name = base_name(&url);
+    let mut name = safe_http_name(&decoded_http_name(&raw_name)).unwrap_or_default();
     let mut size = 0u64;
     let mut direct_download = is_direct_file(&url);
     if let Some(p) = probe(&url).await {
+        if is_unattached_html(&p, &url) {
+            return Ok(err(SHARE_PAGE_HINT));
+        }
         let content_type = p.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
         direct_download = content_type != "text/html" && content_type != "application/xhtml+xml"
             && (direct_download || p.name.is_some()
                 || ["audio/", "video/", "image/"].iter().any(|prefix| content_type.starts_with(prefix))
                 || matches!(content_type, "application/octet-stream" | "application/pdf"));
-        if let Some(n) = p.name {
-            if !n.is_empty() {
-                name = n;
-            }
+        if let Some(n) = p.name.or(p.url_name) {
+            name = n;
         }
         size = p.len;
     }
     if name.is_empty() {
         name = url.clone();
     }
-    let name_ext = ext_of(&name);
+    let name_ext = ext_of_file(&name);
     let final_ext = if name_ext.is_empty() { ext.clone() } else { name_ext };
     let (k, f) = if final_ext.is_empty() { (kind, fmt) } else { kind_of_ext(&final_ext) };
     Ok(Analysis {
@@ -4460,6 +4542,28 @@ pub fn run() {
 /* ============================ 扩展交给主程序的链接 ============================ */
 #[cfg(test)]
 mod grab_tests {
+    #[test]
+    fn download_content_disposition_decodes_and_prefers_extended_names() {
+        assert_eq!(disposition_name("attachment; filename=\"fallback.txt\"; FiLeNaMe* = UTF-8'zh'%E4%B8%80%E9%94%AE.txt").as_deref(), Some("一键.txt"));
+        assert_eq!(disposition_name("attachment; filename=\"%E4%B8%80%E9%94%AE+demo.txt\"").as_deref(), Some("一键+demo.txt"));
+        assert_eq!(disposition_name("attachment; filename=\"原始;文件 100%.txt\"; filename*=UTF-8''%FF").as_deref(), Some("原始;文件 100%.txt"));
+        assert_eq!(disposition_name("attachment; filename*=ISO-8859-1''caf%E9.txt").as_deref(), Some("café.txt"));
+        assert_eq!(disposition_name("attachment; filename*=UTF-8''..%2FCON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(decoded_http_name("%E4%B8%80%ZZ.txt"), "%E4%B8%80%ZZ.txt");
+    }
+
+    #[test]
+    fn only_unattached_html_share_pages_are_rejected() {
+        let mut probe = Probe {
+            len: 7905, ranges: false, name: None, url_name: None,
+            content_type: Some("Text/HTML; charset=UTF-8".into()),
+        };
+        assert!(is_unattached_html(&probe, "https://example.test/s/share"));
+        assert!(!is_unattached_html(&probe, "https://example.test/index.html"));
+        probe.name = Some("附件.html".into());
+        assert!(!is_unattached_html(&probe, "https://example.test/d/file"));
+    }
+
     use super::*;
 
     #[test]
@@ -4734,6 +4838,7 @@ mod resume_tests {
             total_estimated: false,
             current_media_file: None,
             output_file: None,
+            http_output_name: None,
             connection_limit: None,
             label_video_output: false,
             youtube_fragments: false,

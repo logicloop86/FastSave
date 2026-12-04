@@ -1,6 +1,6 @@
 [package]
 name = "fastsave-desktop"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "FastSave — 下载器桌面端（Tauri 2 + Rust）"
 

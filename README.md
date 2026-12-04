@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-与-macos-兼容性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.4**。
+一个用 **Rust + [Tauri 2](https://tauri.app)** 写的跨平台下载器，当前版本 **0.4.5**。
 
 它把三件事放进同一个窗口：**直链多线程分片下载**、**视频站点解析下载**、**浏览器资源嗅探**。界面是一张下载任务表：自绘标题栏下面是工具栏，左边是类别和分类，中间列出名称、大小、状态、进度、速度和剩余时间。底部状态栏显示任务数、总速度、下载目录和剩余空间。
 
@@ -60,8 +60,8 @@
 
 | 平台 | 安装包 | 体积 | 系统要求 |
 | --- | --- | --- | --- |
-| Windows 10 / 11（x64） | `FastSave_0.4.4_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
-| macOS（Apple Silicon + Intel） | `FastSave_0.4.4_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
+| Windows 10 / 11（x64） | `FastSave_0.4.5_x64-setup.exe`（NSIS） | 约 2 MB | 需要 WebView2（Win11 自带；Win10 安装器会引导补齐） |
+| macOS（Apple Silicon + Intel） | `FastSave_0.4.5_universal.dmg` | 以发布页为准 | 在 Finder 中打开 DMG，把 FastSave 拖进「应用程序」 |
 
 **Windows 安装**
 
@@ -202,7 +202,7 @@ macOS 可以 `brew install aria2 yt-dlp ffmpeg`；Windows 从各自 release 页�
 
 ```
 ┌ 标题栏 ───────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.4                                              剪贴板  ─ □ ✕ │
+│ FastSave v0.4.5                                              剪贴板  ─ □ ✕ │
 ├ 工具栏 ───────────────────────────────────────────────────────────────────┤
 │ 添加 URL  恢复  暂停  全部暂停 │ 删除  打开  打开文件夹  清空 │ 选项   搜索 │
 ├ 左侧 ──────────┬ 任务表 ──────────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.4_x64-setup.exe` | 当前用户 / 所有用户二选一 |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.4_universal.dmg` | 通用磁盘映像 |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.5_x64-setup.exe` | 当前用户 / 所有用户二选一 |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.5_universal.dmg` | 通用磁盘映像 |
 
 `.github/workflows/release.yml` 在推送 `v*` 标签或手动指定标签时，分别构建 Windows 与 macOS，并校验：
 
@@ -406,7 +406,7 @@ EOF
 
 ## Chrome 嗅探扩展
 
-`extension/` 是 MV3 扩展（**FastSave 0.2.7**，与主程序同名），不需要上架：
+`extension/` 是 MV3 扩展（**FastSave 0.2.8**，与主程序同名），不需要上架：
 
 1. 打开 `chrome://extensions`，右上角开启「开发者模式」。
 2. 点「加载已解压的扩展程序」，选本仓库的 `extension/` 目录（或在应用里「设置 → 引擎与组件 → 复制扩展路径」拿打包后的副本）。
@@ -511,7 +511,13 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## 更新日志
 
-### v0.4.4（当前）
+### v0.4.5（当前）
+
+- 新建下载窗口在较小尺寸下保留操作按钮，按顺序处理来自浏览器和剪贴板的链接。
+- 解码 HTTP 下载的中文文件名，并识别返回 HTML 的网盘分享页。
+- 任务列表增加随状态变化的快捷按钮和桌面右键菜单。浏览器扩展 0.2.8 提供可直接点击的「使用 FastSave 下载」。
+
+### v0.4.4
 
 - 扩展 0.2.7：点击下载链接时拦住浏览器默认下载，并把地址交给 FastSave。程序没开时在这次点击里拉起；已经开着时直接送进当前程序。浏览器里已经开始的下载，确认收到后才取消。
 - 右键菜单固定为「使用 FastSave 下载」，不再在扩展后台被唤醒时消失。

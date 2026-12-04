@@ -345,11 +345,35 @@ function paintLane(node, t) {
   });
 }
 
+const rowPrimaryActions = {
+  active: ['pause_task', 'pause', '暂停下载'],
+  paused: ['resume_task', 'play', '继续下载'],
+  error: ['resume_task', 'restore', '重试下载'],
+  done: ['open_task_file', 'doc', '打开文件'],
+  'file-deleted': ['redownload_task', 'download', '重新下载'],
+};
+const rowFolderAction = ['open_task_dir', 'folder', '打开所在文件夹'];
+const rowRemoveAction = ['remove_task', 'trash', '移到回收站'];
+const busyTaskActions = new Set();
+
+function rowActions(t) {
+  return [rowPrimaryActions[t.status], rowFolderAction, rowRemoveAction].filter(Boolean);
+}
+
+function rowActionsHTML(t) {
+  return rowActions(t).map(([command, icon, label]) =>
+    `<button type="button" class="icon-btn${command === 'remove_task' ? ' danger' : ''}"
+        data-task-action="${command}" title="${label}" aria-label="${label}">
+        ${ICON[icon]}
+      </button>`
+  ).join('');
+}
+
 function taskHTML(t) {
   const type = t.status === 'file-deleted' ? 'deleted' : tileOf(t);
   const m = rowMetrics(t);
   return `
-  <article class="task${state.selectedId === t.id ? ' sel' : ''}" data-id="${t.id}" data-status="${t.status}">
+  <article tabindex="0" class="task${state.selectedId === t.id ? ' sel' : ''}" data-id="${t.id}" data-status="${t.status}">
     <div class="c-name">
       <span class="row-ico">${ICON[type] || ICON.doc}</span>
       <span class="row-name" title="${esc(t.name || '')}">${esc(t.name || '未命名任务')}</span>
@@ -364,6 +388,7 @@ function taskHTML(t) {
     </div>
     <div class="c-speed">${m.speed}</div>
     <div class="c-eta">${m.eta}</div>
+    <div class="row-actions" role="group" aria-label="任务操作">${rowActionsHTML(t)}</div>
   </article>`;
 }
 
@@ -495,7 +520,7 @@ function syncActions(live) {
   }
   setDis('btnClearDone', !canClear, canClear ? '清空已完成记录' : '还没有已完成的记录');
   const pb = document.getElementById('btnParse');
-  if (pb && !parsing) {
+  if (pb && !analysisRequest) {
     if (pb.disabled !== !canParse) pb.disabled = !canParse;
     const tip = canParse ? '解析链接（回车同效）' : '先输入或粘贴链接';
     if (pb.title !== tip) pb.title = tip;
@@ -684,27 +709,23 @@ const recentExternal = new Map();
 const decodeKeys = new Map();
 function handleExternal(url, autoStart, decodeKey) {
   const u = (url || '').trim();
-  if (!u) return;
+  if (!/^(https?:\/\/|magnet:)/i.test(u)) return;
   const now = Date.now();
-  for (const [key, at] of recentExternal) if (now - at > 8000) recentExternal.delete(key);
-  // 点击会同时走协议和本地端口，几秒内的同一条链接只处理一次。
-  if (recentExternal.has(u) && now - recentExternal.get(u) < 4000) return;
-  recentExternal.set(u, now);
+  for (const [key, at] of recentExternal) if (now - at > 4000) recentExternal.delete(key);
+  // 协议和本地端口可能转发同一链接。只在收到请求时去重。
+  const queued = state.pendingExternal.find(link => link.url === u);
   if (decodeKey) decodeKeys.set(u, String(decodeKey));
-  if (parsing || adding || state.analysis?.source === 'ytdlp') {
-    state.pendingExternal.push({ url: u, autoStart, decodeKey: decodeKey || '' });
+  if (queued) {
+    queued.autoStart ||= autoStart;
     return;
   }
-  setPage('queue');
-  const input = document.getElementById('urlInput');
-  input.value = u;
-  input.focus();
-  input.select();
-  toast(u.startsWith('magnet:') ? '收到磁力链接，正在解析' : '收到浏览器链接，正在解析');
-  analyze(autoStart);
+  if (recentExternal.has(u)) return;
+  recentExternal.set(u, now);
+  state.pendingExternal.push({ url: u, autoStart });
+  showNextExternal();
 }
 
-let parsing = false;
+let analysisRequest = null;
 let adding = false;
 
 function clearAnalysis() {
@@ -714,23 +735,37 @@ function clearAnalysis() {
 }
 
 function showNextExternal() {
-  if (parsing || adding || state.analysis?.source === 'ytdlp') return;
+  if (analysisRequest || adding || !state.pendingExternal.length) return;
+  const input = document.getElementById('urlInput');
+  const visible = [...document.querySelectorAll('.modal:not(.hidden)')];
+  if (visible.some(modal => modal.id !== 'addModal') || (visible.length && input.value.trim())) return;
   const next = state.pendingExternal.shift();
-  if (next) handleExternal(next.url, next.autoStart, next.decodeKey);
+  setPage('queue');
+  clearAnalysis();
+  state.taskDir = null;
+  input.value = next.url;
+  focusUrl();
+  analyze(next.autoStart);
 }
 
 async function analyze(autoStart = true) {
   const u = document.getElementById('urlInput').value.trim();
   if (!u) { toast('先粘一个链接再解析'); focusUrl(); return; }
-  if (parsing || adding) return;
-  if (!/^(https?:\/\/|magnet:)/.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
+  if (analysisRequest || adding) return;
+  if (!/^(https?:\/\/|magnet:)/i.test(u)) { toast('只支持 http/https 链接或磁力链'); return; }
   const btn = document.getElementById('btnParse');
-  parsing = true;
+  const modal = document.getElementById('addModal');
+  if (modal.classList.contains('hidden')) focusUrl();
+  const request = {};
+  analysisRequest = request;
   btn.disabled = true; btn.textContent = '识别中…';
   clearAnalysis();
+  const note = document.getElementById('anNote');
+  note.textContent = '正在识别下载链接…';
+  note.classList.remove('hidden');
   try {
     const a = TAURI ? await inv('analyze_url', { url: u }) : demoAnalyze(u);
-    if (document.getElementById('urlInput').value.trim() !== u) return;
+    if (analysisRequest !== request || document.getElementById('urlInput').value.trim() !== u) return;
     state.analysis = a;
     state.analysisUrl = u;
     state.sel = 0;
@@ -743,13 +778,19 @@ async function analyze(autoStart = true) {
       (document.querySelector('#qList .q-card') || document.getElementById('btnStart')).focus();
     }
   } catch (e) {
-    toast('解析失败：' + (e.message || e));
+    const message = '解析失败：' + (e.message || e);
+    if (analysisRequest === request && document.getElementById('urlInput').value.trim() === u) {
+      state.analysis = { ok: false, error: message };
+      state.analysisUrl = u;
+      renderAnalysis();
+    }
   } finally {
-    parsing = false;
-    btn.textContent = '识别';
-    syncActions();
-    // 解析期间用户又点了一次「下载」：把刚存下的那条链接接着处理
-    if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
+    if (analysisRequest === request) {
+      analysisRequest = null;
+      btn.textContent = '识别';
+      syncActions();
+      showNextExternal();
+    }
   }
 }
 
@@ -809,14 +850,14 @@ async function startDownload(start = true) {
     state.taskDir = null;
     renderAddDir();
     if (state.analysisUrl === u) clearAnalysis();
-    document.getElementById('addModal').classList.add('hidden');
+    closeModal(document.getElementById('addModal'));
     refresh();
   } catch (e) {
     toast('添加失败：' + (e.message || e));
     setAddReady(!!(state.analysis && state.analysis.ok));
   } finally {
     adding = false;
-    if (document.getElementById('urlInput').value.trim() === u) showNextExternal();
+    showNextExternal();
   }
 }
 
@@ -1197,10 +1238,28 @@ function openModal(id) {
   }
   syncTabs();
 }
+function hideModal(modal) {
+  if (modal.id === 'addModal' && !modal.classList.contains('hidden') && analysisRequest && !adding) {
+    analysisRequest = null;
+    document.getElementById('urlInput').value = '';
+    document.getElementById('btnParse').textContent = '识别';
+    clearAnalysis();
+    syncActions();
+  }
+  modal.classList.add('hidden');
+}
+
+function closeModal(modal) {
+  hideModal(modal);
+  syncTabs();
+  showNextExternal();
+}
+
 function closeAllModals() {
-  document.querySelectorAll('.modal').forEach(m => m.classList.add('hidden'));
+  document.querySelectorAll('.modal').forEach(hideModal);
   document.getElementById('clipPop').classList.add('hidden');
   syncTabs();
+  showNextExternal();
 }
 
 /* ---------------- 通用 ---------------- */
@@ -1328,7 +1387,129 @@ function bindGlobalDrag(appWin) {
 }
 
 /* ---------------- 事件 ---------------- */
+function desktopMenuItems(task) {
+  if (!task) return [
+    ['add', '添加下载链接'],
+    ['open_download_dir', '打开下载目录'],
+  ];
+  const byStatus = {
+    active: ['pause_task', '暂停下载'],
+    paused: ['resume_task', '继续下载'],
+    error: ['resume_task', '重试下载'],
+    done: ['open_task_file', '打开文件'],
+    'file-deleted': ['redownload_task', '重新下载'],
+  };
+  return [
+    byStatus[task.status],
+    ['open_task_dir', '打开所在文件夹'],
+    task.url && ['copy', '复制下载链接'],
+    ['remove_task', '移到回收站'],
+  ].filter(Boolean);
+}
+
+function bindDesktopContextMenu() {
+  const menu = document.getElementById('taskContextMenu');
+  const body = document.getElementById('body');
+  const editable = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+  let taskId = null;
+  let previousFocus = null;
+
+  function close(restoreFocus = false) {
+    if (menu.classList.contains('hidden')) return;
+    menu.classList.add('hidden');
+    if (restoreFocus && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+  }
+
+  function show(target, x, y) {
+    const row = target.closest('.task');
+    const task = row && liveTasks().find(item => item.id === row.dataset.id);
+    previousFocus = row || document.activeElement;
+    taskId = task?.id || null;
+    if (task) {
+      state.selectedId = task.id;
+      body.querySelectorAll('.task').forEach(item => item.classList.toggle('sel', item === row));
+      syncActions();
+    }
+    menu.replaceChildren(...desktopMenuItems(task).map(([command, label]) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.tabIndex = -1;
+      item.dataset.command = command;
+      item.setAttribute('role', 'menuitem');
+      item.textContent = label;
+      return item;
+    }));
+    menu.classList.remove('hidden');
+    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px';
+    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4)) + 'px';
+    menu.firstElementChild.focus({ preventScroll: true });
+  }
+
+  document.addEventListener('contextmenu', event => {
+    if (event.target.closest(editable)) return;
+    event.preventDefault();
+    if (menu.contains(event.target)) return;
+    if (!body.contains(event.target)) { close(); return; }
+    if (event.clientX || event.clientY) show(event.target, event.clientX, event.clientY);
+    else {
+      const rect = event.target.getBoundingClientRect();
+      show(event.target, rect.left, rect.bottom);
+    }
+  });
+  body.addEventListener('keydown', event => {
+    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+    event.preventDefault();
+    const rect = event.target.getBoundingClientRect();
+    show(event.target, rect.left, rect.bottom);
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    if (event.key === 'Tab') { close(true); return; }
+    const items = [...menu.children];
+    const index = items.indexOf(document.activeElement);
+    const next = {
+      ArrowDown: (index + 1) % items.length,
+      ArrowUp: (index + items.length - 1) % items.length,
+      Home: 0,
+      End: items.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    items[next].focus();
+  });
+  menu.addEventListener('click', async event => {
+    const command = event.target.closest('[data-command]')?.dataset.command;
+    if (!command) return;
+    close(true);
+    const task = taskId && liveTasks().find(item => item.id === taskId);
+    if ((taskId && !task) || !desktopMenuItems(task).some(([name]) => name === command)) return;
+    try {
+      if (command === 'add') focusUrl();
+      else if (command === 'copy') {
+        await inv('write_clipboard', { text: task.url });
+        toast('已复制下载链接');
+      } else {
+        await inv(command, task ? { id: task.id } : undefined);
+        await refresh();
+      }
+    } catch (error) {
+      toast(String(error.message || error));
+    }
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!menu.contains(event.target)) close();
+  });
+  body.addEventListener('scroll', () => close());
+  window.addEventListener('blur', () => close());
+  window.addEventListener('resize', () => close());
+}
+
 function bindEvents() {
+  bindDesktopContextMenu();
   // 平台适配：Windows 上不使用 macOS 红绿灯留白
   if (!/Mac|iPhone|iPad/.test(navigator.userAgent)) document.body.classList.add('win');
 
@@ -1381,11 +1562,10 @@ function bindEvents() {
     const q = search.value.trim();
     if (/^(https?:\/\/|magnet:)/.test(q)) {
       clearTimeout(searchTimer);
-      document.getElementById('urlInput').value = q;
       search.value = '';
       state.query = '';
       renderTasks();
-      analyze();
+      handleExternal(q, true);
     } else {
       e.preventDefault();
     }
@@ -1470,14 +1650,29 @@ function bindEvents() {
 
   // 队列操作
   const taskList = document.getElementById('taskList');
-  taskList.addEventListener('click', e => {
+  taskList.addEventListener('click', async e => {
+    const button = e.target.closest('[data-task-action]');
     const row = e.target.closest('.task');
     if (!row) return;
     state.selectedId = row.dataset.id;
     taskList.querySelectorAll('.task').forEach(n => n.classList.toggle('sel', n.dataset.id === state.selectedId));
     syncActions();
+    if (!button) return;
+    const task = selectedTask();
+    const command = button.dataset.taskAction;
+    if (!task || busyTaskActions.has(task.id) || !rowActions(task).some(([name]) => name === command)) return;
+    busyTaskActions.add(task.id);
+    try {
+      await inv(command, { id: task.id });
+      await refresh();
+    } catch (er) {
+      toast(String(er.message || er));
+    } finally {
+      busyTaskActions.delete(task.id);
+    }
   });
   taskList.addEventListener('dblclick', async e => {
+    if (e.target.closest('[data-task-action]')) return;
     const row = e.target.closest('.task');
     if (!row) return;
     const t = state.tasks.find(x => x.id === row.dataset.id);
@@ -1542,9 +1737,8 @@ function bindEvents() {
   document.getElementById('clipList').addEventListener('click', e => {
     const b = e.target.closest('[data-clip]');
     if (!b) return;
-    document.getElementById('urlInput').value = b.dataset.clip;
     closeClipPop();
-    analyze();
+    handleExternal(b.dataset.clip, true);
   });
   // 点空白处 / 别处即收起剪贴板历史（按钮自身除外，否则会关了又开）
   document.addEventListener('pointerdown', e => {
@@ -1556,17 +1750,18 @@ function bindEvents() {
   window.addEventListener('blur', closeClipPop);
 
   // 弹窗关闭
-  document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => {
-    document.getElementById(b.dataset.close).classList.add('hidden');
-    syncTabs();
+  document.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => {
+    closeModal(document.getElementById(button.dataset.close));
   }));
-  document.querySelectorAll('.modal').forEach(m => {
-    m.addEventListener('click', e => { if (e.target === m) { m.classList.add('hidden'); syncTabs(); } });
+  document.querySelectorAll('.modal').forEach(modal => {
+    modal.addEventListener('click', event => {
+      if (event.target === modal) closeModal(modal);
+    });
   });
-  document.addEventListener('keydown', e => {
-    if (e.key !== 'Escape') return;
-    const open = [...document.querySelectorAll('.modal')].filter(m => !m.classList.contains('hidden'));
-    if (open.length) open[open.length - 1].classList.add('hidden');
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const open = [...document.querySelectorAll('.modal:not(.hidden)')];
+    if (open.length) closeModal(open[open.length - 1]);
     else closeAllModals();
   });
 

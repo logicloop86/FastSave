@@ -672,6 +672,23 @@ body:not(.win) .win-ctrls { display: none; }
 .st-dir b { max-width: min(240px, 32vw); overflow: hidden; text-overflow: ellipsis; }
 .st-free { color: #7f8da0; }
 
+
+.task-context-menu {
+  position: fixed; z-index: 90; min-width: 150px; max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px); overflow-y: auto; padding: 4px;
+  border: 1px solid #dbe4ef; border-radius: 8px; background: #fff;
+  box-shadow: 0 8px 24px rgba(20, 42, 72, .2);
+}
+.task-context-menu button {
+  display: block; width: 100%; min-height: 32px; padding: 5px 10px;
+  border-radius: 5px; text-align: left; color: #263b53; font-size: 13px;
+}
+.task-context-menu button:hover, .task-context-menu button:focus-visible {
+  outline: none; background: #e8f2fc;
+}
+.task-context-menu [data-command="remove_task"] { color: #b42318; }
+.task:focus-visible { outline: 2px solid #1463b0; outline-offset: -2px; }
+
 /* ================= 弹窗 ================= */
 .modal {
   position: fixed; inset: 0; z-index: 100;
@@ -1394,6 +1411,43 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   text-overflow: ellipsis;
   font-size: 13px; color: #3e4c5e; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
+
+/* 任务表的列宽按列表区域计算，操作按钮始终在右侧。 */
+#viewQueue .sheet {
+  container-type: inline-size;
+  --cols: minmax(0, 1.45fr) minmax(4rem, .62fr) minmax(3.2rem, .5fr) minmax(4rem, 1.55fr)
+          minmax(4rem, .72fr) minmax(4rem, .68fr) 92px;
+}
+.row-actions { display: flex; justify-content: flex-end; gap: 4px; }
+.row-actions .icon-btn { width: 28px; height: 28px; }
+.row-actions svg {
+  width: 15px; height: 15px; fill: none; stroke: #506b8d; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.row-actions button:focus-visible { outline: 2px solid #1463b0; outline-offset: 1px; }
+@container (max-width: 560px) {
+  .sheet-head, .task {
+    grid-template-columns: minmax(0, 1fr) minmax(2.9rem, auto) minmax(2.8rem, auto)
+                           minmax(2.8rem, .8fr) minmax(3.2rem, auto) 92px;
+  }
+  .sheet-head > .c-eta, .task > .c-eta { display: none; }
+}
+@container (max-width: 400px) {
+  .sheet-head, .task {
+    grid-template-columns: minmax(0, 1fr) minmax(2.8rem, auto) minmax(2.8rem, .8fr) 92px;
+  }
+  .sheet-head > :nth-child(2), .task > .c-size, .sheet-head > .c-speed, .task > .c-speed { display: none; }
+}
+
+@container (max-width: 285px) {
+  .sheet-head, .task { grid-template-columns: minmax(0, 1fr) 92px; }
+  .sheet-head > :nth-child(3), .sheet-head > :nth-child(4) { display: none; }
+  .task { height: 64px; row-gap: 2px; padding-block: 4px; }
+  .task > .row-actions { grid-area: 1 / 2; }
+  .task > .c-status { grid-area: 2 / 1; }
+  .task > .c-prog { grid-area: 2 / 2; }
+}
+
 .c-prog { display: flex; flex-direction: column; justify-content: center; gap: 6px; min-width: 0; }
 .prog-main { display: flex; align-items: center; min-width: 0; }
 .row-bar {
@@ -1447,11 +1501,18 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 /* 新建下载：一张表单，地址 / 识别结果 / 保存位置 / 底栏动作 */
 .add-card {
   width: min(460px, 100%);
-  padding: 16px 18px 0;
+  padding: 16px 0 0;
   gap: 0;
   border-radius: 12px;
 }
-.add-card .modal-head { margin-bottom: 2px; }
+.add-card .modal-head { flex: 0 0 auto; margin: 0 18px 2px; }
+.add-card > .dropcard {
+  min-height: 0;
+  min-width: 0;
+  padding: 0 18px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .add-card .modal-head h3 { font-size: 16px; font-weight: 680; letter-spacing: -.2px; }
 .add-label {
   display: block;
@@ -1461,7 +1522,8 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   color: #667587;
 }
 .add-card .dropcard > .add-label:first-child { margin-top: 8px; }
-.add-card .url-row { gap: 6px; }
+.add-card .url-row { gap: 6px; flex-wrap: wrap; }
+.add-card .url-line { min-width: min(180px, 100%); }
 .add-card .url-line {
   height: 36px;
   padding: 0 10px;
@@ -1545,7 +1607,7 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 }
 .add-foot {
   display: flex; justify-content: flex-end; align-items: center; gap: 8px;
-  margin: 16px -18px 0;
+  flex: 0 0 auto; flex-wrap: wrap;
   padding: 12px 18px;
   border-top: 1px solid #e7edf3;
 }
@@ -1554,3 +1616,15 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
   background: #d7e2ec; color: #8ea0b3; box-shadow: none; cursor: default;
 }
 .add-foot .ghost:disabled { color: #b3bfcd; border-color: #e8eef4; background: #fff; }
+
+@media (max-height: 360px) {
+  #addModal { padding: 8px; }
+  .add-card { max-height: calc(100vh - 16px); padding-top: 6px; }
+  .add-foot { padding-block: 6px; }
+}
+
+@media (max-width: 350px) {
+  .add-card .modal-head { margin-inline: 10px; }
+  .add-card > .dropcard, .add-foot { padding-inline: 10px; }
+  .add-foot .ghost, .add-foot .btn-primary { min-width: 0; padding-inline: 8px; }
+}

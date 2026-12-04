@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6f87a0)](#windows-and-macos-compatibility)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c9f70)](LICENSE)
 
-A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.4**.
+A cross-platform downloader built with **Rust + [Tauri 2](https://tauri.app)**, currently at **0.4.5**.
 
 It puts three things in one window: **multi-threaded Range downloads for direct links**, **video-site parsing and downloading**, and **browser resource sniffing**. The UI is a task table: a custom title bar, a toolbar, categories on the left, and columns for name, size, status, progress, speed and time remaining. The status bar shows the task count, total speed, download folder and free disk space.
 
@@ -60,8 +60,8 @@ Official installers are published on [GitHub Releases](https://github.com/logicl
 
 | Platform | Installer | Size | Requirements |
 | --- | --- | --- | --- |
-| Windows 10 / 11 (x64) | `FastSave_0.4.4_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
-| macOS (Apple Silicon + Intel) | `FastSave_0.4.4_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
+| Windows 10 / 11 (x64) | `FastSave_0.4.5_x64-setup.exe` (NSIS) | ~2 MB | WebView2 required (bundled on Win11; the Win10 installer guides you to install it) |
+| macOS (Apple Silicon + Intel) | `FastSave_0.4.5_universal.dmg` | see release page | Open the DMG in Finder and drag FastSave into Applications |
 
 **Windows install**
 
@@ -202,7 +202,7 @@ Pause is soft (shards exit at slice boundaries and keep their connections); dele
 
 ```
 ┌ Title bar ────────────────────────────────────────────────────────────────┐
-│ FastSave v0.4.4                                          Clipboard  ─ □ ✕ │
+│ FastSave v0.4.5                                          Clipboard  ─ □ ✕ │
 ├ Toolbar ──────────────────────────────────────────────────────────────────┤
 │ Add URL  Resume  Pause  Pause all │ Delete  Open  Folder  Clear │ Options   │
 ├ Sidebar ────────┬ Task table ─────────────────────────────────────────────┤
@@ -334,8 +334,8 @@ npm run build -- --bundles dmg --target universal-apple-darwin
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.4_x64-setup.exe` | Current user / all users |
-| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.4_universal.dmg` | Universal disk image |
+| Windows | `src-tauri/target/release/bundle/nsis/FastSave_0.4.5_x64-setup.exe` | Current user / all users |
+| macOS | `src-tauri/target/universal-apple-darwin/release/bundle/dmg/FastSave_0.4.5_universal.dmg` | Universal disk image |
 
 `.github/workflows/release.yml` builds Windows and macOS on a `v*` tag (or a manual tag) and verifies:
 
@@ -406,7 +406,7 @@ Platform differences live in `src-tauri/src/platform.rs` and the window config; 
 
 ## Chrome sniffing extension
 
-`extension/` is an MV3 extension (**FastSave 0.2.7**, same name as the app) that does not need a store listing:
+`extension/` is an MV3 extension (**FastSave 0.2.8**, same name as the app) that does not need a store listing:
 
 1. Open `chrome://extensions` and enable Developer mode.
 2. Click "Load unpacked" and select the repo's `extension/` folder (or use "Settings → Engines & components → Copy extension path" for the packaged copy).
@@ -511,7 +511,13 @@ toggle_maximize  win_drag_begin  win_drag_to  win_drag_end  hide_to_tray  quit_a
 
 ## Changelog
 
-### v0.4.4 (current)
+### v0.4.5 (current)
+
+- Keep the new download controls visible in small windows and process links from the browser and clipboard in order.
+- Decode HTTP download filenames and identify share links that return HTML pages.
+- Add status-aware task shortcuts and a desktop context menu. Browser extension 0.2.8 adds a direct FastSave download command.
+
+### v0.4.4
 
 - Extension 0.2.7: clicking a download link cancels the browser's own download and hands the address to FastSave. A closed app is launched by that click; a running app receives the address directly. A download the browser already started is cancelled only after FastSave confirms it.
 - The context menu stays as「使用 FastSave 下载」and is no longer cleared when the extension background wakes up.

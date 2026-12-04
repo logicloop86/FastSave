@@ -145,8 +145,9 @@
             <span>大小</span>
             <span>状态</span>
             <span>进度</span>
-            <span>速度</span>
-            <span>剩余时间</span>
+            <span class="c-speed">速度</span>
+            <span class="c-eta">剩余时间</span>
+            <span>操作</span>
           </div>
           <div class="qc-body" id="body">
             <div class="task-list" id="taskList"></div>
@@ -212,6 +213,8 @@
 </div>
 
 <!-- ===== 添加 URL ===== -->
+<div class="task-context-menu hidden" id="taskContextMenu" role="menu" aria-label="下载任务菜单"></div>
+
 <div class="modal hidden" id="addModal">
   <div class="modal-card add-card">
     <div class="modal-head">
