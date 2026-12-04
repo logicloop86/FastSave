@@ -1416,31 +1416,45 @@ input, textarea, [contenteditable="true"], .selectable { user-select: text; -web
 #viewQueue .sheet {
   container-type: inline-size;
   --cols: minmax(0, 1.45fr) minmax(4rem, .62fr) minmax(3.2rem, .5fr) minmax(4rem, 1.55fr)
-          minmax(4rem, .72fr) minmax(4rem, .68fr) 92px;
+          minmax(4rem, .72fr) minmax(4rem, .68fr) 184px;
 }
 .row-actions { display: flex; justify-content: flex-end; gap: 4px; }
-.row-actions .icon-btn { width: 28px; height: 28px; }
+.row-action {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 28px; padding: 0 6px; border-radius: 5px;
+  white-space: nowrap; color: #294865; font-size: 12px; background: #edf3fa;
+}
+.row-action:hover, .row-action[aria-expanded="true"] { background: #dce9f7; }
+.row-action[data-task-more] { background: transparent; }
+.row-action[data-task-more]:hover, .row-action[data-task-more][aria-expanded="true"] { background: #edf3fa; }
+.row-action > span[aria-hidden] { display: flex; }
 .row-actions svg {
   width: 15px; height: 15px; fill: none; stroke: #506b8d; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round;
 }
 .row-actions button:focus-visible { outline: 2px solid #1463b0; outline-offset: 1px; }
+@container (max-width: 650px) {
+  #viewQueue .sheet-head, #viewQueue .task { --cols: minmax(0, 1fr) minmax(3rem, .6fr)
+    minmax(2.8rem, .5fr) minmax(3rem, .9fr) minmax(3.2rem, .6fr) minmax(3.4rem, .6fr) 104px; }
+  .row-action > span[aria-hidden], .row-action[data-task-action="open_task_dir"] { display: none; }
+}
 @container (max-width: 560px) {
   .sheet-head, .task {
     grid-template-columns: minmax(0, 1fr) minmax(2.9rem, auto) minmax(2.8rem, auto)
-                           minmax(2.8rem, .8fr) minmax(3.2rem, auto) 92px;
+                           minmax(2.8rem, .8fr) minmax(3.2rem, auto) 104px;
   }
   .sheet-head > .c-eta, .task > .c-eta { display: none; }
 }
 @container (max-width: 400px) {
   .sheet-head, .task {
-    grid-template-columns: minmax(0, 1fr) minmax(2.8rem, auto) minmax(2.8rem, .8fr) 92px;
+    grid-template-columns: minmax(0, 1fr) minmax(2.8rem, auto) minmax(2.8rem, .8fr) 104px;
   }
   .sheet-head > :nth-child(2), .task > .c-size, .sheet-head > .c-speed, .task > .c-speed { display: none; }
 }
 
 @container (max-width: 285px) {
-  .sheet-head, .task { grid-template-columns: minmax(0, 1fr) 92px; }
+  .row-action[data-task-action] { display: none; }
+  .sheet-head, .task { grid-template-columns: minmax(0, 1fr) 104px; }
   .sheet-head > :nth-child(3), .sheet-head > :nth-child(4) { display: none; }
   .task { height: 64px; row-gap: 2px; padding-block: 4px; }
   .task > .row-actions { grid-area: 1 / 2; }

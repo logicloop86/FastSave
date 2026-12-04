@@ -352,21 +352,22 @@ const rowPrimaryActions = {
   done: ['open_task_file', 'doc', '打开文件'],
   'file-deleted': ['redownload_task', 'download', '重新下载'],
 };
-const rowFolderAction = ['open_task_dir', 'folder', '打开所在文件夹'];
-const rowRemoveAction = ['remove_task', 'trash', '移到回收站'];
+const rowFolderAction = ['open_task_dir', 'folder', '打开所在文件夹', '目录'];
 const busyTaskActions = new Set();
 
 function rowActions(t) {
-  return [rowPrimaryActions[t.status], rowFolderAction, rowRemoveAction].filter(Boolean);
+  return [rowPrimaryActions[t.status], rowFolderAction].filter(Boolean);
 }
 
 function rowActionsHTML(t) {
-  return rowActions(t).map(([command, icon, label]) =>
-    `<button type="button" class="icon-btn${command === 'remove_task' ? ' danger' : ''}"
-        data-task-action="${command}" title="${label}" aria-label="${label}">
-        ${ICON[icon]}
+  const primary = rowActions(t).map(([command, icon, label, shortLabel]) =>
+    `<button type="button" class="row-action" data-task-action="${command}"
+        title="${label}" aria-label="${label}">
+        <span aria-hidden="true">${ICON[icon]}</span><span>${shortLabel || label}</span>
       </button>`
   ).join('');
+  return primary + `<button type="button" class="row-action" data-task-more
+      aria-haspopup="menu" aria-expanded="false" aria-controls="taskContextMenu" title="更多任务操作">更多</button>`;
 }
 
 function taskHTML(t) {
@@ -1392,16 +1393,8 @@ function desktopMenuItems(task) {
     ['add', '添加下载链接'],
     ['open_download_dir', '打开下载目录'],
   ];
-  const byStatus = {
-    active: ['pause_task', '暂停下载'],
-    paused: ['resume_task', '继续下载'],
-    error: ['resume_task', '重试下载'],
-    done: ['open_task_file', '打开文件'],
-    'file-deleted': ['redownload_task', '重新下载'],
-  };
   return [
-    byStatus[task.status],
-    ['open_task_dir', '打开所在文件夹'],
+    ...rowActions(task).map(([command, , label]) => [command, label]),
     task.url && ['copy', '复制下载链接'],
     ['remove_task', '移到回收站'],
   ].filter(Boolean);
@@ -1413,24 +1406,33 @@ function bindDesktopContextMenu() {
   const editable = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
   let taskId = null;
   let previousFocus = null;
+  let moreButton = null;
 
   function close(restoreFocus = false) {
     if (menu.classList.contains('hidden')) return;
     menu.classList.add('hidden');
+    moreButton?.setAttribute('aria-expanded', 'false');
+    moreButton = null;
     if (restoreFocus && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
   }
 
-  function show(target, x, y) {
+  function show(target, x, y, trigger = null) {
+    close();
     const row = target.closest('.task');
     const task = row && liveTasks().find(item => item.id === row.dataset.id);
-    previousFocus = row || document.activeElement;
+    if (trigger && !task) return;
+    moreButton = trigger;
+    moreButton?.setAttribute('aria-expanded', 'true');
+    previousFocus = trigger || row || document.activeElement;
     taskId = task?.id || null;
     if (task) {
       state.selectedId = task.id;
       body.querySelectorAll('.task').forEach(item => item.classList.toggle('sel', item === row));
       syncActions();
     }
-    menu.replaceChildren(...desktopMenuItems(task).map(([command, label]) => {
+    const items = desktopMenuItems(task).filter(([command]) =>
+      !trigger || !row.querySelector(`[data-task-action="${command}"]`)?.getClientRects().length);
+    menu.replaceChildren(...items.map(([command, label]) => {
       const item = document.createElement('button');
       item.type = 'button';
       item.tabIndex = -1;
@@ -1455,6 +1457,13 @@ function bindDesktopContextMenu() {
       const rect = event.target.getBoundingClientRect();
       show(event.target, rect.left, rect.bottom);
     }
+  });
+  body.addEventListener('click', event => {
+    const trigger = event.target.closest('[data-task-more]');
+    if (!trigger) return;
+    if (trigger === moreButton) { close(true); return; }
+    const rect = trigger.getBoundingClientRect();
+    show(trigger, rect.left, rect.bottom + 2, trigger);
   });
   body.addEventListener('keydown', event => {
     if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
@@ -1501,7 +1510,7 @@ function bindDesktopContextMenu() {
     }
   });
   document.addEventListener('pointerdown', event => {
-    if (!menu.contains(event.target)) close();
+    if (!menu.contains(event.target) && !moreButton?.contains(event.target)) close();
   });
   body.addEventListener('scroll', () => close());
   window.addEventListener('blur', () => close());
@@ -1672,7 +1681,7 @@ function bindEvents() {
     }
   });
   taskList.addEventListener('dblclick', async e => {
-    if (e.target.closest('[data-task-action]')) return;
+    if (e.target.closest('.row-actions')) return;
     const row = e.target.closest('.task');
     if (!row) return;
     const t = state.tasks.find(x => x.id === row.dataset.id);
